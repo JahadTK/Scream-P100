@@ -51,6 +51,7 @@ struct HcArgs {
     int8_t* tq = nullptr;   // and its split twin, or null
     float* td = nullptr;
     int up2 = 0;            // FNX_HC_UP2 (idea 62): 1 the next share's up weights after the share's dots, 2 a later share's to L2 early
+    int up8 = 0;            // FNX_HC_UP8 (qwen4-dev): k_hc's up part on 8 lanes a column, a block's shares at once (UP8)
 };
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
@@ -151,7 +152,17 @@ template <int T, bool H16> struct HcUp {
 // vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
 // T = 15)
 // H16 (FNX_HC_F16): the dots' activations in f16, scaled per 32 to at most 1, and the weights made f16 (dot8h)
-template <int T, bool ONE, bool WALK, bool H16>
+// UP8 (FNX_HC_UP8, qwen4-dev): the up part with 8 lanes a column (H_UB of them hold lo's blocks; the default's 16 lanes left 8 idle), so a share
+// takes 256 threads and a block runs both of its shares at once (64 shares on 56 blocks: 8 blocks took two in turn, and the read waited for
+// them). Each lane's dot is the default's; the butterfly over the 8 lanes is the default's 16-lane one less its last step, which added the idle
+// lanes' zeros: the same sums, the same bits. Only with every share in one pass (H_UPS <= 2 grid, not WALK) and int8 dots.
+#ifndef FNX_HC8_X_T
+#define FNX_HC8_X_T 4
+#endif
+// UP8's kernels take the xmad dots from FNX_HC8_X_T rows (hc_bench: 2-4 us a read at 4-6 rows once UP8 freed registers; xmad and vmad give the
+// same sums, p100_compat.h); the default kernels keep hc_x
+template <bool UP8> constexpr int hc_xu(int T) { return UP8 ? (T >= FNX_HC8_X_T ? 1 : FNX_HC_LOW_F) : hc_x(T); }
+template <int T, bool ONE, bool WALK, bool H16, bool UP8 = false>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     using Lq = typename std::conditional<H16, __half, int8_t>::type;
     static_assert(sizeof(HcUp<T, H16>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
@@ -236,7 +247,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int q = 0; q < NQ; ++q) {
                     const int ch = q * H_TPRD + j;
                     if constexpr (H16) acc = fmaf(sc[q] * xd[k][ch / 4], dot8h(u[q], *reinterpret_cast<const uint4*>(&xq[k][ch * 8])), acc);
-                    else acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i<hc_x(T)>(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                    else acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i<hc_xu<UP8>(T)>(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
                 }
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
@@ -283,8 +294,22 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
-    load_up(blockIdx.x);
-    if ((a.up2 & 2) && ulive)
+    constexpr int U8 = 8;
+    static_assert(!UP8 || (H_UB == U8 && 2 * H_UPC * U8 < H_DT), "UP8: 8 lo blocks, two shares beside the barrier thread");
+    const int uj8 = t % U8, udd8 = (t / U8) % H_UPC, hs = t / (H_UPC * U8), vbh = (int) blockIdx.x + hs * (int) grid;
+    const bool ulive8 = UP8 && t < 2 * H_UPC * U8 && vbh < H_UPS;
+    if constexpr (UP8) {
+        if (ulive8)
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const size_t urow = (size_t) cc * N + vbh * H_UPC + udd8;
+                const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj8 * 32);
+                wq[cc][0] = __ldg(wp);
+                wq[cc][1] = __ldg(wp + 1);
+                wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj8);
+            }
+    } else load_up(blockIdx.x);
+    if (!UP8 && (a.up2 & 2) && ulive)
         for (int v2 = (int) blockIdx.x + (int) grid; v2 < H_UPS; v2 += (int) grid)
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
@@ -366,6 +391,73 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
     __syncthreads();
     }
+    if constexpr (UP8) {
+        // ---------------- up (UP8): share hs of the block (vbh) on threads [256 hs, 256 hs + 256)
+        __shared__ float G[2][T][HC][H_UPC];
+        __shared__ float M[2][T][H_UPC];
+        const int nsh = (int) blockIdx.x + (int) grid < H_UPS ? 2 : 1;
+        float wsc[HC];
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive8 ? f16(wsh[cc]) : 0.f;
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            const float dl = ld[k][uj8];
+            float acc[HC];
+            const int4* xp = reinterpret_cast<const int4*>(&lq[k][uj8 * 32]);
+            const int4 x0 = xp[0], x1 = xp[1];
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
+                int sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.x, x0.x, 0);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.y, x0.y, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.z, x0.z, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.w, x0.w, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.x, x1.x, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.y, x1.y, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.z, x1.z, sacc);
+                sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.w, x1.w, sacc);
+                acc[cc] = wsc[cc] * dl * (float) sacc;
+            }
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+#pragma unroll
+                for (int o = 1; o < U8; o <<= 1) acc[cc] += __shfl_xor_sync(0xffffffffu, acc[cc], o);
+                if (ulive8 && uj8 == 0) G[hs][k][cc][udd8] = acc[cc];
+            }
+        }
+        __syncthreads();
+        for (int e = t; e < nsh * T * HC * H_UPC; e += H_DT) {
+            const int sh = e / (T * HC * H_UPC), e2 = e % (T * HC * H_UPC);
+            const int col = e2 % H_UPC, cc = (e2 / H_UPC) % HC, k = e2 / (H_UPC * HC), dc = ((int) blockIdx.x + sh * (int) grid) * H_UPC + col;
+            const float rv = rprime(a, k, cc, dc);
+            if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
+            G[sh][k][cc][col] = sigm(G[sh][k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
+        }
+        __syncthreads();
+        for (int e = t; e < nsh * T * H_UPC; e += H_DT) {
+            const int sh = e / (T * H_UPC), e2 = e % (T * H_UPC), col = e2 % H_UPC, k = e2 / H_UPC;
+            const float sum = (G[sh][k][0][col] + G[sh][k][1][col] + G[sh][k][2][col] + G[sh][k][3][col]) / (float) HC;
+            a.mixed[(size_t) k * N + ((int) blockIdx.x + sh * (int) grid) * H_UPC + col] = sum;
+            M[sh][k][col] = sum;
+        }
+        if (!a.q8) return;
+        __syncthreads();
+        for (int w = warp; w < nsh * T; w += H_DT / 32) {   // a warp a (share, row)
+            const int sh = w / T, kk = w % T, b = (int) blockIdx.x + sh * (int) grid;
+            const float xi = M[sh][kk][lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float dq = amax / 127.0f;
+            block_q8_1& yq = a.q8[(size_t) kk * (N / 32) + b];
+            const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
+            yq.qs[lane] = qv;
+            if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
+            if (a.tq) {
+                a.tq[(size_t) kk * N + b * 32 + lane] = qv;
+                if (lane == 0) a.td[(size_t) kk * (N / 32) + b] = __half2float(__float2half(dq));
+            }
+        }
+        return;
+    }
     // ---------------- up, share vb = 32 columns b
     vb = blockIdx.x;
     do {
@@ -397,14 +489,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
             const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
-            int sacc = dp4a_x<hc_x(T)>((int) w0.x, x0.x, 0);
-            sacc = dp4a_x<hc_x(T)>((int) w0.y, x0.y, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w0.z, x0.z, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w0.w, x0.w, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w1.x, x1.x, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w1.y, x1.y, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w1.z, x1.z, sacc);
-            sacc = dp4a_x<hc_x(T)>((int) w1.w, x1.w, sacc);
+            int sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.x, x0.x, 0);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.y, x0.y, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.z, x0.z, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w0.w, x0.w, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.x, x1.x, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.y, x1.y, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.z, x1.z, sacc);
+            sacc = dp4a_x<hc_xu<UP8>(T)>((int) w1.w, x1.w, sacc);
             acc[cc] = wsc[cc] * dl * (float) sacc;
         }
         }
@@ -453,6 +545,16 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
 template <int T, bool H16> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
+    if constexpr (!H16) {
+        if (a.up8 && grid == H_BLOCKS && H_UPS <= 2 * grid) {   // FNX_HC_UP8
+            if constexpr (T > 8) { k_hc<T, false, false, false, true><<<grid, H_DT, 0, st>>>(a); return; }
+            else {
+            if (one) k_hc<T, true, false, false, true><<<grid, H_DT, 0, st>>>(a);
+            else k_hc<T, false, false, false, true><<<grid, H_DT, 0, st>>>(a);
+            return;
+            }
+        }
+    }
     if constexpr (T <= 8) {
         if (one) {
             if (grid < H_BLOCKS) k_hc<T, true, true, H16><<<grid, H_DT, 0, st>>>(a);

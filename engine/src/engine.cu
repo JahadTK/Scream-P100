@@ -1770,7 +1770,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // and publish in one launch
     static const int fold = [] {
         const int f = (int) env_int("FNX_FOLD", 0);
-        if (f < 0 || f > 7) throw std::runtime_error("FNX_FOLD: a sum of 1 (split and publish in the router), 2 (f16 rows in the router), 4 (the guesses' plan and publish)");
+        if (f < 0 || f > 15) throw std::runtime_error("FNX_FOLD: a sum of 1 (split and publish in the router), 2 (f16 rows in the router), 4 (the guesses' plan and publish), "
+                                                       "8 (qwen4-dev: 2 without the expert cache too)");
         if (f) std::fprintf(stderr, "fnx: FNX_FOLD %d: a window's small launches folded into their neighbours\n", f);
         return f;
     }();
@@ -1808,6 +1809,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
     if (over && (fold & 2) && !lat) rt.xh = b.xh16;
+    // FNX_FOLD 8 (qwen4-dev): every expert in VRAM (no cache, so not `over`): the row kernels' f16 rows from the router's blocks too, the same
+    // __float2half_rn of the same mixed rows as k_f32_f16_rows, a launch less a layer
+    if (!over && (fold & 8) && (fold & 2) && !lat && !sh_in && b.xh16) rt.xh = b.xh16;
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
@@ -1911,7 +1915,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else if (b.xh16) {
         if (lat) lat_in();
-        else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
+        else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);

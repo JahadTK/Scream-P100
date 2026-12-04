@@ -1296,6 +1296,13 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
         return u;
     }();
     a.up2 = up2;
+    // FNX_HC_UP8=1 (qwen4-dev): k_hc's up part on 8 lanes a column, a block's two shares at once (hc.cuh UP8; the same bits)
+    static const int up8 = [] {
+        const int u = (int) env_int("FNX_HC_UP8", 0);
+        if (u) std::fprintf(stderr, "fnx: FNX_HC_UP8 1: the hc read's up part on 8 lanes a column, a block's shares at once\n");
+        return u ? 1 : 0;
+    }();
+    a.up8 = up8;
     cudaStream_t s = (cudaStream_t) st;
     const bool one = T <= hc1_rows(), h16 = hc_f16();
     const int grid = hc_grid();

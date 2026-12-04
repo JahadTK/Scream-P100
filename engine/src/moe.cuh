@@ -544,7 +544,16 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
         *counter = 0u;
     }
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][3] = rr_now();
-    if (!ec.n_slots) return;
+    if (!ec.n_slots) {
+        if (rr_t && e == 0) {   // qwen4-dev: no expert cache (no plan, no publish): the launch's slot closed here, so FNX_RR_TIMES counts it
+            const unsigned n = rr_tn & 4095u;
+            rr_tt[n][4] = rr_tt[n][5] = rr_tt[n][3];
+            rr_tt[(n + 1) & 4095u][0] = ~0ull;
+            rr_tt[(n + 1) & 4095u][6] = rr_tt[(n + 1) & 4095u][7] = 0ull;
+            rr_tn = rr_tn + 1;
+        }
+        return;
+    }
     __syncthreads();
     if (warp == 0) cache_plan(gu, nj, layer, ec, list, rt.cpu, rt.cpu_list, rt.cpu_share);
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][4] = rr_now();

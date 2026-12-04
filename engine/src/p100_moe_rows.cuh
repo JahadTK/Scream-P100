@@ -155,7 +155,7 @@ struct RowArgs {
 
 // one run of the row: its 32 weights, then each token's sum. On the IQ gate|up types the products stay on the grid's small integers and the
 // run's scale goes once on each sum: 16 multiplies a run fewer, and an FP16 sum of 16 products keeps its bits as well as the scaled ones
-template <int TY, int TT, int IB>
+template <int TY, int TT, int IB, bool XS = false>
 __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uint4* tab, const Tabs& t, const int run, const uint4* const (&xp)[TT], const int n,
                                         float (&s)[TT]) {
     uint32_t rw[RunWords<TY>::n];
@@ -227,7 +227,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             half2 h = as_half2(0u);
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
-                const uint4 x = __ldg(xp[k] + 4 * run + q);
+                const uint4 x = XS ? xp[k][4 * run + q] : __ldg(xp[k] + 4 * run + q);
                 h = __hfma2(as_half2(o[q].x), as_half2(x.x), h);
                 h = __hfma2(as_half2(o[q].y), as_half2(x.y), h);
                 h = __hfma2(as_half2(o[q].z), as_half2(x.z), h);
@@ -241,7 +241,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             }
 #pragma unroll
             for (int q = 2; q < 4; ++q) {
-                const uint4 x = __ldg(xp[k] + 4 * run + q);
+                const uint4 x = XS ? xp[k][4 * run + q] : __ldg(xp[k] + 4 * run + q);
                 h = __hfma2(as_half2(o[q].x), as_half2(x.x), h);
                 h = __hfma2(as_half2(o[q].y), as_half2(x.y), h);
                 h = __hfma2(as_half2(o[q].z), as_half2(x.z), h);
@@ -260,7 +260,7 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             half2 h = as_half2(0u);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                const uint4 x = __ldg(xp[k] + 4 * run + q);
+                const uint4 x = XS ? xp[k][4 * run + q] : __ldg(xp[k] + 4 * run + q);
                 h = __hfma2(as_half2(o[q].x), as_half2(x.x), h);
                 h = __hfma2(as_half2(o[q].y), as_half2(x.y), h);
                 h = __hfma2(as_half2(o[q].z), as_half2(x.z), h);
@@ -271,7 +271,10 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
     }
 }
 
-template <int TY, int TT, int BT, int G>
+// XS (FNX_ROWS_XS, qwen4-dev): the job's activation rows staged in shared memory once a block (after the tables) and read from there, instead
+// of each lane reading them through L1 for every run of its weights (rows_bench.cu: 18 % of a two-row gate|up launch). The same values in the
+// same sums: the same bits. For windows whose rows fit FNX_ROWS_XS_KB (16 KB: Qwen4-35B's gate|up up to 4 rows, its down at every size)
+template <int TY, int TT, int BT, int G, bool XS = false>
 __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
     extern __shared__ uint4 tab[];
@@ -302,8 +305,15 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     }
     const Tabs t = a.t;
     stage_tabs<TY>(t, tab, tid, BT);
-    __syncthreads();
     const int n = min(TT, __ldg(&J->n));
+    uint4* const xs = tab + TabU<TY>::n;   // XS: the job's n rows after the tables
+    if constexpr (XS) {
+        for (int k = 0; k < n; ++k) {
+            const uint4* src = a.X + size_t(__ldg(&J->y[k])) * a.ldx_u;
+            for (int i = tid; i < a.ldx_u; i += BT) xs[size_t(k) * a.ldx_u + i] = __ldg(src + i);
+        }
+    }
+    __syncthreads();
     const int row = int(blockIdx.x) * (BT / G) + tid / G, part = tid % G, N = a.N;
     float s[TT];
 #pragma unroll
@@ -311,7 +321,7 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     if (row < N) {
         const uint4* xp[TT];
 #pragma unroll
-        for (int k = 0; k < TT; ++k) xp[k] = a.X + (k < n ? size_t(__ldg(&J->y[k])) * a.ldx_u : size_t(0));
+        for (int k = 0; k < TT; ++k) xp[k] = XS ? xs + size_t(k < n ? k : 0) * a.ldx_u : a.X + (k < n ? size_t(__ldg(&J->y[k])) * a.ldx_u : size_t(0));
         const char* base = a.ep ? a.ep[we_i] : a.wa + size_t(we_i) * a.sa;
         const uint8_t* rowp = reinterpret_cast<const uint8_t*>(base) + size_t(row) * a.row_bytes;
         const int nruns = a.K / 32, ngr = (nruns + RUNS - 1) / RUNS;
@@ -322,23 +332,23 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
             group_load<TY>(rowp + off_b, int(a.row_bytes) - off_b, W, a.ldcg != 0);
             const int r0 = g * RUNS;
             if constexpr (RUNS == 8) {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
-                row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
-                row_run<TY, TT, 4>(W, tab, t, r0 + 4, xp, n, s);
-                row_run<TY, TT, 5>(W, tab, t, r0 + 5, xp, n, s);
-                row_run<TY, TT, 6>(W, tab, t, r0 + 6, xp, n, s);
-                row_run<TY, TT, 7>(W, tab, t, r0 + 7, xp, n, s);
+                row_run<TY, TT, 0, XS>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 1, XS>(W, tab, t, r0 + 1, xp, n, s);
+                row_run<TY, TT, 2, XS>(W, tab, t, r0 + 2, xp, n, s);
+                row_run<TY, TT, 3, XS>(W, tab, t, r0 + 3, xp, n, s);
+                row_run<TY, TT, 4, XS>(W, tab, t, r0 + 4, xp, n, s);
+                row_run<TY, TT, 5, XS>(W, tab, t, r0 + 5, xp, n, s);
+                row_run<TY, TT, 6, XS>(W, tab, t, r0 + 6, xp, n, s);
+                row_run<TY, TT, 7, XS>(W, tab, t, r0 + 7, xp, n, s);
             } else {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 0, XS>(W, tab, t, r0, xp, n, s);
 #if FNX_Q35   // GupLLM q4_35b (8): upstream's rows_tail_patch.py (poc-4x-p100 5007e53): a slice ending on a group's run 0
-                if (r0 + 1 < nruns) row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
+                if (r0 + 1 < nruns) row_run<TY, TT, 1, XS>(W, tab, t, r0 + 1, xp, n, s);
 #else
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
+                row_run<TY, TT, 1, XS>(W, tab, t, r0 + 1, xp, n, s);
 #endif
-                if (r0 + 2 < nruns) row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                if (r0 + 3 < nruns) row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
+                if (r0 + 2 < nruns) row_run<TY, TT, 2, XS>(W, tab, t, r0 + 2, xp, n, s);
+                if (r0 + 3 < nruns) row_run<TY, TT, 3, XS>(W, tab, t, r0 + 3, xp, n, s);
             }
         }
     }
@@ -355,18 +365,39 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     }
 }
 
+template <int TY, int BT, int G, bool XS>
+void rows_launch_bt_x(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
+    const int tt = T <= 4 ? std::max(T, 1) : T <= 6 ? 6 : T <= 8 ? 8 : T <= 12 ? 12 : 16;
+    const size_t smem = size_t(TabU<TY>::n) * 16 + (XS ? size_t(tt) * a.ldx_u * 16 : 0);
+    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap);
+    if (T <= 1) k_moe_rows<TY, 1, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T == 2) k_moe_rows<TY, 2, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T == 3) k_moe_rows<TY, 3, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T == 4) k_moe_rows<TY, 4, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T <= 6) k_moe_rows<TY, 6, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T <= 8) k_moe_rows<TY, 8, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else if (T <= 12) k_moe_rows<TY, 12, BT, G, XS><<<grid, BT, smem, s>>>(a);
+    else k_moe_rows<TY, 16, BT, G, XS><<<grid, BT, smem, s>>>(a);
+}
+// FNX_ROWS_XS=1 (qwen4-dev): the row kernels' activation rows in shared memory when a window's rows fit FNX_ROWS_XS_KB (default 16)
+inline size_t rows_xs_bytes() {
+    static const size_t v = [] {
+        const char* e = std::getenv("FNX_ROWS_XS");
+        if (!(e && std::atoi(e) != 0)) return size_t(0);
+        const char* k = std::getenv("FNX_ROWS_XS_KB");
+        const long kb = k ? std::atol(k) : 16;
+        if (kb < 1 || kb > 40) throw std::runtime_error("FNX_ROWS_XS_KB: 1 .. 40 KB of a block's shared memory for its rows");
+        std::fprintf(stderr, "fnx: FNX_ROWS_XS 1: the expert rows' activations staged in shared memory when they fit %ld KB\n", kb);
+        return size_t(kb) * 1024;
+    }();
+    return v;
+}
 template <int TY, int BT, int G = kRowG<TY>>
 void rows_launch_bt(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
-    constexpr size_t smem = size_t(TabU<TY>::n) * 16;
-    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap);
-    if (T <= 1) k_moe_rows<TY, 1, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 2) k_moe_rows<TY, 2, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 3) k_moe_rows<TY, 3, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 4) k_moe_rows<TY, 4, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 6) k_moe_rows<TY, 6, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 8) k_moe_rows<TY, 8, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 12) k_moe_rows<TY, 12, BT, G><<<grid, BT, smem, s>>>(a);
-    else k_moe_rows<TY, 16, BT, G><<<grid, BT, smem, s>>>(a);
+    const size_t xb = rows_xs_bytes();
+    const int tt = T <= 4 ? std::max(T, 1) : T <= 6 ? 6 : T <= 8 ? 8 : T <= 12 ? 12 : 16;
+    if (xb && size_t(tt) * a.ldx_u * 16 <= xb) rows_launch_bt_x<TY, BT, G, true>(a, T, njobs_cap, s);
+    else rows_launch_bt_x<TY, BT, G, false>(a, T, njobs_cap, s);
 }
 
 // FNX_ROWS_BT (phases 0 and 1) and FNX_ROWS_BT2 (phase 2, the experts copied in after the wait): threads a block, 256 (the

@@ -80,6 +80,10 @@ public:
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    // GupLLM read progress (2026-11-26): the same count inside a pass, report only, from any thread (a CUDA host callback after
+    // each layer on card 0's stream: it follows the cards, not the host, which enqueues a pass ahead)
+    std::function<void(int)> on_prefill_rows;
+    int pf_rows_base_ = 0, pf_rows_pass_ = 0;   // the pass's first row and its rows (prefill(), for on_prefill_rows)
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token
     static constexpr int IMAGE_TOK = 1 << 30;
@@ -202,12 +206,25 @@ public:
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
         size_t total() const;
+        // a state in a file (Engine::save_state with a folder): host[] point into its mapping, no RAM is held
+        int fd = -1;
+        void* map = nullptr;
+        size_t map_bytes = 0;
+        bool on_disk() const { return fd >= 0; }
+        std::string path;   // a disk state's file: deleted with the state (and its .meta) unless keep_files
+        static inline bool keep_files = false;   // the engine quits: disk states stay for its next start
+        size_t ram() const { return on_disk() ? 0 : total(); }
         SeqState() = default;
         SeqState(const SeqState&) = delete;
         SeqState& operator=(const SeqState&) = delete;
         ~SeqState();
     };
-    std::shared_ptr<SeqState> save_state(bool kv);
+    // dir: the state in an unlinked file in that folder instead of host memory (a conversation parked on disk)
+    std::shared_ptr<SeqState> save_state(bool kv, const char* dir = nullptr);
+    // a kv state saved in an earlier run (its file at `path`, the sizes its meta records), or null when the file does not fit
+    static std::shared_ptr<SeqState> adopt_state(const std::string& path, std::vector<int> tokens, const std::vector<size_t>& bytes);
+    // a state in host memory to a file in a disk state's layout (each card's bytes at 4 KiB-aligned offsets)
+    static bool write_state_file(const SeqState& s, const std::string& path);
     size_t state_bytes(bool kv);   // what save_state(kv) would take in host memory, all cards
     long host_free_mib() const;    // MemAvailable now
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold

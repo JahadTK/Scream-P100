@@ -35,8 +35,12 @@ constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD 
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
 #else
+#ifndef FNX_NEXP
+#define FNX_NEXP 512   // GupLLM: 256 for an expert-pruned release (Groot-65B-A6B: 256 experts a layer in its own file)
+#endif
+static_assert(FNX_NEXP % 32 == 0 && FNX_NEXP >= 64 && FNX_NEXP <= 512, "FNX_NEXP: a multiple of 32, 64 to 512");
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+constexpr int NL = 48, NEXP = FNX_NEXP, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
 #endif
@@ -68,7 +72,7 @@ static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;   // GupLLM even 3-card split: 32-value units (card_split.hpp)
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");

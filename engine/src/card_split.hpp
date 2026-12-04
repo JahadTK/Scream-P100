@@ -22,7 +22,11 @@ constexpr int khead_first(int n, int c) { return c * (NVH / n) / VPK; }
 constexpr int khead_count(int n, int c) { return ((c + 1) * (NVH / n) - 1) / VPK - khead_first(n, c) + 1; }
 // The FF width in whole 32-value blocks, the first cards one block more when they do not divide evenly: card c's
 // slice [ff_lo, ff_hi). Three cards: 224, 224, 192
-constexpr int ff_lo(int n, int c) { return 32 * (c * (FF / 32 / n) + (c < FF / 32 % n ? c : FF / 32 % n)); }
+// GupLLM even 3-card split (2026-11-26): whole 32-value blocks again, as Strata splits them: two cards 320, 320; three 224, 224, 192.
+// The P100 prompt kernels read the down matrix 64 columns a step and zero a slice's last half step (p100_moe.cu);
+// 64-value blocks (256, 192, 192) left cards 1 and 2 with ~3 GB unused, since card 0 sets every card's slot count
+constexpr int FF_UNIT = 32;
+constexpr int ff_lo(int n, int c) { return FF_UNIT * (c * (FF / FF_UNIT / n) + (c < FF / FF_UNIT % n ? c : FF / FF_UNIT % n)); }
 constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
 
 namespace split_check {

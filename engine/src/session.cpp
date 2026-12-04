@@ -10,6 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <sys/statvfs.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <string>
 
 namespace fnx {
@@ -221,17 +225,29 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     auto park_live = [&](size_t held) {
         if (caching) park_live_(held);
     };
-    if (from_parked > from_live) {
+    // a parked conversation is loaded only when the reading it saves outweighs its load: its bytes at ~0.4 GB/s from
+    // disk or ~4 GB/s from RAM, against FNX_RESTORE_TOK_S (800) tokens read a second
+    size_t gain_min = 0;
+    if (best_parked >= 0) {
+        static const double tok_s = (double) std::max(1LL, (long long) env_int("FNX_RESTORE_TOK_S", 800));
+        const auto& kv = cache_->parked[(size_t) best_parked].kv;
+        gain_min = (size_t) ((double) kv->total() / 1e9 / (kv->on_disk() ? 0.4 : 4.0) * tok_s);
+    }
+    if (best_parked >= 0 && from_parked > from_live && from_parked <= from_live + gain_min)
+        std::fprintf(stderr, "conversation cache: a parked one shares %zu more tokens, less than its load is worth (%zu): not restored\n",
+                     from_parked - from_live, gain_min);
+    if (from_parked > from_live + gain_min) {
         // out of the cache before the live sequence is parked: making room evicts by index, and could evict this one
         Conv c = std::move(cache_->parked[(size_t) best_parked]);
         cache_->parked.erase(cache_->parked.begin() + best_parked);
-        size_t held = c.kv->total();
+        size_t held = c.kv->ram();
         for (const State& s : c.ckpts) held += s->total();
         park_live(held);
         const auto t_load = std::chrono::steady_clock::now();
         try {
             e_.load_state(*c.kv);
         } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
+            c.t_used = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
             cache_->parked.push_back(std::move(c));
             throw;
         }
@@ -243,7 +259,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     } else if (from_live < hist.size()) {
         // the checkpoint held by its State: making room for the live sequence drops live checkpoints from the front
         const State ck = ck_live >= 0 ? live_.ckpts[(size_t) ck_live] : nullptr;
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live(0);
+        // not when the prompt leaves it inside the model's own last reply: only the reply differs (a client that drops
+        // the thinking from earlier replies), and no prompt sends that version again
+        const bool own_reply = reply_from_ > 0 && from_live + 64 >= reply_from_;
+        if (own_reply && hist.size() - from_live >= DROP_PARK_MIN)
+            std::fprintf(stderr, "conversation cache: the prompt leaves %zu tokens of the model's last reply: not parked\n", hist.size() - from_live);
+        if (!own_reply && (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN)) park_live(0);
         if (ck) {
             e_.load_state(*ck);
         } else {
@@ -258,6 +279,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
+    reply_from_ = body;
     // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;
@@ -294,13 +316,20 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.on_prefill_chunk = [&, pos](int done) {
                 if (progress) progress((int) pos + done, n);
             };
+            if (on_read_rows) {   // GupLLM read progress: copied into each note, so no race with the reset below
+                const auto rep = on_read_rows;
+                const int total = (int) n;
+                e_.on_prefill_rows = [rep, pos, total](int done) { rep((int) pos + done, total); };
+            }
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
+                e_.on_prefill_rows = nullptr;
                 throw;
             }
             e_.on_prefill_chunk = nullptr;
+            e_.on_prefill_rows = nullptr;
             pos = end;
         }
         if (end == body) break;
@@ -315,6 +344,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                     if (s->tokens.size() < root) c.ckpts.push_back(s);
                 c.len = root;
                 c.used = ++cache_->clock;
+                c.t_used = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
                 cache_->parked.push_back(std::move(c));
                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
@@ -338,7 +368,7 @@ size_t Session::bytes_held() const {
     size_t t = 0;
     for (const State& s : live_.ckpts) t += s->total();
     for (const Conv& c : cache_->parked) {
-        t += c.kv->total();
+        t += c.kv->ram();
         for (const State& s : c.ckpts) t += s->total();
     }
     return t;
@@ -354,12 +384,14 @@ void Session::park_live_(size_t held) {
     const size_t need = e_.state_bytes(true);
     const long reserve = env_int("FNX_PARK_RESERVE_MIB", 3072);
     if (need > cache_->budget) {
-        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) are more than the budget (%zu MiB): not parked\n", hist.size(), need >> 20, cache_->budget >> 20);
+        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) are more than the budget (%zu MiB): not parked in RAM\n", hist.size(), need >> 20, cache_->budget >> 20);
+        park_disk_(need);
         return;
     }
     evict(need + held);
     if ((long) (need >> 20) > e_.host_free_mib() - reserve) {
-        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) with %ld MiB of RAM free: not parked\n", hist.size(), need >> 20, e_.host_free_mib());
+        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) with %ld MiB of RAM free: not parked in RAM\n", hist.size(), need >> 20, e_.host_free_mib());
+        park_disk_(need);
         return;
     }
     Conv c;
@@ -368,9 +400,220 @@ void Session::park_live_(size_t held) {
     c.ckpts = live_.ckpts;
     c.len = hist.size();
     c.used = live_.used;
+    c.t_used = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     cache_->parked.push_back(std::move(c));
     std::fprintf(stderr, "conversation cache: parked %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", hist.size(), ms_since(t_park),
                  cache_->parked.size(), bytes_held());
+}
+
+bool Session::park_keeps() {
+    e_.use_lane(lane_);
+    const std::vector<int>& hist = e_.history();
+    if (cache_->budget == 0 || hist.size() < PARK_MIN) return true;   // nothing worth keeping: park() as before
+    for (const Conv& p : cache_->parked)
+        if (p.kv->tokens == hist) return true;
+    const size_t need = e_.state_bytes(true);
+    const long reserve = env_int("FNX_PARK_RESERVE_MIB", 3072);
+    return need <= cache_->budget && (long) (need >> 20) <= e_.host_free_mib() + (long) (bytes_held() >> 20) - reserve;
+}
+
+// a disk state's .meta (fnx_persist_cache_patch.py): "FNXC0001", the fingerprint, each card's bytes, the tokens and the
+// last use; written to .meta.tmp and renamed, so a quit cut short leaves no meta and its file is deleted at the next start
+void write_meta_(const ConvCache& cc, const std::string& path, const Engine::SeqState& s, double t_used) {
+    if (path.empty() || cc.fingerprint.empty()) return;
+    const std::string tmp = path + ".meta.tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const uint32_t fl = (uint32_t) cc.fingerprint.size(), nc = (uint32_t) s.bytes.size();
+    const uint64_t nt = s.tokens.size();
+    bool ok = std::fwrite("FNXC0001", 1, 8, f) == 8 && std::fwrite(&fl, 4, 1, f) == 1 &&
+              std::fwrite(cc.fingerprint.data(), 1, fl, f) == fl && std::fwrite(&nc, 4, 1, f) == 1;
+    for (size_t b : s.bytes) {
+        const uint64_t v = b;
+        ok = ok && std::fwrite(&v, 8, 1, f) == 1;
+    }
+    ok = ok && std::fwrite(&nt, 8, 1, f) == 1 && std::fwrite(s.tokens.data(), sizeof(int), nt, f) == nt &&
+         std::fwrite(&t_used, 8, 1, f) == 1;
+    ok = std::fflush(f) == 0 && ok;
+    fsync(fileno(f));
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok || std::rename(tmp.c_str(), (path + ".meta").c_str()) != 0) std::remove(tmp.c_str());
+}
+
+size_t adopt_disk_cache(ConvCache& cc) {
+    if (cc.dir.empty() || cc.fingerprint.empty()) return 0;
+    DIR* d = opendir(cc.dir.c_str());
+    if (!d) return 0;
+    std::vector<std::string> data, metas;
+    while (dirent* ent = readdir(d)) {
+        const std::string n = ent->d_name;
+        if (n.rfind("fnx-park-", 0) != 0) continue;
+        if (n.size() > 5 && n.compare(n.size() - 5, 5, ".meta") == 0) metas.push_back(n);
+        else if (n.find('.') == std::string::npos) data.push_back(n);
+        else std::remove((cc.dir + "/" + n).c_str());   // a .meta.tmp a cut-short quit left
+    }
+    closedir(d);
+    std::vector<CachedConv> got;
+    size_t dropped = 0;
+    for (const std::string& m : metas) {
+        const std::string base = cc.dir + "/" + m.substr(0, m.size() - 5);
+        FILE* f = std::fopen((cc.dir + "/" + m).c_str(), "rb");
+        char magic[8] = {};
+        uint32_t fl = 0, nc = 0;
+        uint64_t nt = 0;
+        double t = 0;
+        std::string fp;
+        std::vector<size_t> bytes;
+        std::vector<int> toks;
+        bool ok = f != nullptr && std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "FNXC0001", 8) == 0 &&
+                  std::fread(&fl, 4, 1, f) == 1 && fl > 0 && fl < 65536;
+        if (ok) {
+            fp.resize(fl);
+            ok = std::fread(fp.data(), 1, fl, f) == fl;
+        }
+        ok = ok && fp == cc.fingerprint && std::fread(&nc, 4, 1, f) == 1 && nc == (uint32_t) NCARD;
+        for (uint32_t i = 0; ok && i < nc; ++i) {
+            uint64_t v = 0;
+            ok = std::fread(&v, 8, 1, f) == 1;
+            bytes.push_back((size_t) v);
+        }
+        ok = ok && std::fread(&nt, 8, 1, f) == 1 && nt >= PARK_MIN && nt < ((uint64_t) 1 << 24);
+        if (ok) {
+            toks.resize((size_t) nt);
+            ok = std::fread(toks.data(), sizeof(int), (size_t) nt, f) == nt;
+        }
+        ok = ok && std::fread(&t, 8, 1, f) == 1;
+        if (f) std::fclose(f);
+        std::shared_ptr<Engine::SeqState> s = ok ? Engine::adopt_state(base, std::move(toks), bytes) : nullptr;
+        if (!s) {
+            std::remove(base.c_str());
+            std::remove((base + ".meta").c_str());
+            ++dropped;
+            continue;
+        }
+        CachedConv c;
+        c.len = s->tokens.size();
+        c.t_used = t;
+        c.kv = std::move(s);
+        got.push_back(std::move(c));
+    }
+    for (const std::string& n : data)   // no .meta: a quit cut short, or a conversation with pictures
+        if (std::find(metas.begin(), metas.end(), n + ".meta") == metas.end()) {
+            std::remove((cc.dir + "/" + n).c_str());
+            ++dropped;
+        }
+    std::sort(got.begin(), got.end(), [](const CachedConv& x, const CachedConv& y) { return x.t_used < y.t_used; });
+    const size_t n = got.size();
+    for (CachedConv& c : got) {
+        c.used = ++cc.clock;
+        cc.parked.push_back(std::move(c));
+    }
+    std::fprintf(stderr, "conversation cache: %zu conversations adopted from %s (%zu files of another engine or cut short deleted)\n", n,
+                 cc.dir.c_str(), dropped);
+    return n;
+}
+
+size_t persist_ram_parked(ConvCache& cc) {
+    if (cc.dir.empty() || cc.fingerprint.empty()) return 0;
+    size_t n = 0, held = 0;
+    for (const CachedConv& p : cc.parked)
+        if (p.kv && p.kv->on_disk()) held += p.kv->map_bytes;
+    for (const CachedConv& p : cc.parked) {
+        if (!p.kv || p.kv->on_disk() || !p.kv->kv || !p.kv->images.empty() || p.kv->tokens.size() < PARK_MIN) continue;
+        size_t len = 0;
+        for (size_t b : p.kv->bytes) len += (b + 4095) / 4096 * 4096;
+        if (held + len > cc.disk_cap) continue;
+        std::string path = cc.dir + "/fnx-park-XXXXXX";
+        const int fd = mkstemp(path.data());
+        if (fd < 0) continue;
+        close(fd);
+        if (!Engine::write_state_file(*p.kv, path)) {
+            std::remove(path.c_str());
+            continue;
+        }
+        write_meta_(cc, path, *p.kv, p.t_used);
+        held += len;
+        ++n;
+    }
+    return n;
+}
+
+size_t trim_disk(ConvCache& cc, size_t cap, size_t at_most) {
+    size_t n = 0;
+    while (n < at_most) {
+        size_t held = 0;
+        long old = -1;
+        for (size_t i = 0; i < cc.parked.size(); ++i)
+            if (cc.parked[i].kv && cc.parked[i].kv->on_disk()) {
+                held += cc.parked[i].kv->map_bytes;
+                if (old < 0 || cc.parked[i].used < cc.parked[(size_t) old].used) old = (long) i;
+            }
+        if (old < 0 || held <= cap) break;
+        std::fprintf(stderr, "conversation cache: deleted %zu tokens from disk\n", cc.parked[(size_t) old].len);
+        cc.parked.erase(cc.parked.begin() + old);
+        ++cc.evictions;
+        ++n;
+    }
+    return n;
+}
+
+size_t Session::live_ckpt_bytes() const {
+    size_t t = 0;
+    for (const State& s : live_.ckpts) t += s->total();
+    return t;
+}
+
+size_t Session::disk_held() const {
+    size_t t = 0;
+    for (const Conv& c : cache_->parked)
+        if (c.kv->on_disk()) t += c.kv->map_bytes;
+    return t;
+}
+
+void Session::park_disk_(size_t need) {
+    const char* dir = std::getenv("FNX_PARK_DIR");
+    if (!dir || !*dir) {
+        std::fprintf(stderr, "conversation cache: not parked (FNX_PARK_DIR is not set): its next turn reads it again\n");
+        return;
+    }
+    const size_t cap = cache_->disk_cap;
+    if (need > cap) {
+        std::fprintf(stderr, "conversation cache: %zu MiB are more than the disk limit (%zu GiB): not parked\n", need >> 20, cap >> 30);
+        return;
+    }
+    trim_disk(*cache_, cap - need);   // the oldest conversations on disk out
+    struct statvfs fs{};
+    if (statvfs(dir, &fs) != 0 || (size_t) fs.f_bavail * fs.f_frsize < need + ((size_t) 4 << 30)) {
+        std::fprintf(stderr, "conversation cache: no room in %s for %zu MiB (and 4 GiB spare): not parked\n", dir, need >> 20);
+        return;
+    }
+    Conv c;
+    const auto t_park = std::chrono::steady_clock::now();
+    try {
+        c.kv = e_.save_state(true, dir);
+    } catch (const std::exception& x) {
+        std::fprintf(stderr, "conversation cache: not parked on disk: %s\n", x.what());
+        return;
+    }
+    c.ckpts = live_.ckpts;
+    c.len = e_.history().size();
+    c.used = live_.used;
+    if (!cache_->fingerprint.empty() && c.kv->images.empty())   // its .meta: the file outlives this run
+        write_meta_(*cache_, c.kv->path, *c.kv, std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
+    c.t_used = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    cache_->parked.push_back(std::move(c));
+    std::fprintf(stderr, "conversation cache: parked %zu tokens on disk (%zu MiB) in %.0f ms, parked=%zu\n", e_.history().size(),
+                 need >> 20, ms_since(t_park), cache_->parked.size());
+}
+
+void Session::persist_live() {
+    if (cache_->dir.empty() || cache_->fingerprint.empty()) return;
+    e_.use_lane(lane_);
+    const std::vector<int>& hist = e_.history();
+    if (hist.size() < PARK_MIN) return;
+    for (const Conv& p : cache_->parked)
+        if (p.kv && p.kv->tokens == hist) return;   // parked already (a RAM one is written by persist_ram_parked)
+    park_disk_(e_.state_bytes(true));
 }
 
 void Session::park() {
@@ -400,10 +643,12 @@ void Session::reload(const Engine::SeqState& s) {
 
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
-    while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
-        size_t old = 0;
-        for (size_t i = 1; i < cache_->parked.size(); ++i)
-            if (cache_->parked[i].used < cache_->parked[old].used) old = i;
+    while (bytes_held() + need > cache_->budget) {
+        long found = -1;   // the oldest parked in RAM (one on disk frees no RAM)
+        for (size_t i = 0; i < cache_->parked.size(); ++i)
+            if (!cache_->parked[i].kv->on_disk() && (found < 0 || cache_->parked[i].used < cache_->parked[(size_t) found].used)) found = (long) i;
+        if (found < 0) break;
+        const size_t old = (size_t) found;
         std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[old].len);
         cache_->parked.erase(cache_->parked.begin() + old);
         ++cache_->evictions;

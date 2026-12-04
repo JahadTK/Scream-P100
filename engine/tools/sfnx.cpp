@@ -29,6 +29,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -64,6 +68,8 @@ void say(const std::string& line) {
     std::fputc('\n', stdout);
     std::fflush(stdout);
 }
+// GupLLM read progress: a read's progress inside a prefill pass, Strata's PP line (from a CUDA host callback's thread; say() locks)
+void read_rows_line(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
@@ -393,6 +399,7 @@ struct Slot {
     std::chrono::steady_clock::time_point t0;
     long used = 0;   // last admission or finish, for choosing which idle lane to park
     std::chrono::steady_clock::time_point idle_since;   // its last reply's end (an arena's idle lanes park after IDLE_PARK)
+    std::chrono::steady_clock::time_point kept_since;   // the idle_since upkeep last kept on its lane (said once)
     // a decoding slot whose conversation was taken off its lane because the pool ran out (every decoding lane needed
     // a page): its request state stays, and so does its lane (never dealt to another slot meanwhile); it resumes from
     // `held` (its conversation, x not among it; kept here, not in the conversation cache, so nothing evicts it) once
@@ -412,7 +419,8 @@ constexpr int ADMIT_REPLY = 2048;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
-constexpr std::chrono::seconds IDLE_PARK{120}, UPKEEP{5};
+constexpr std::chrono::seconds UPKEEP{5};
+const std::chrono::seconds IDLE_PARK{std::max<long long>(5, fnx::env_int("FNX_IDLE_PARK_S", 120))};
 
 struct Server {
     Args a;
@@ -454,10 +462,153 @@ struct Server {
     // FNX_ARENA, while experts are lent: idle lanes past IDLE_PARK parked, then the slots the freed pages allow given
     // back (Engine::arena_reclaim: not within its hold after a lend)
     std::chrono::steady_clock::time_point last_upkeep;
+
+    // GupLLM's Cache card: with FNX_PARK_DIR, each upkeep writes status.json there (every conversation held: on a slot's
+    // lane, parked in RAM, parked on disk) and reads ctl.txt there when it changes (disk_gib=N: the disk limit; a new
+    // seq=N with action=oldest|all: the least recently used conversation on disk deleted, or every one on disk)
+    const std::string info_dir = [] {
+        const char* d = std::getenv("FNX_PARK_DIR");
+        return std::string(d ? d : "");
+    }();
+    bool ctl_seen = false;
+    long ctl_seq = -1;
+    std::filesystem::file_time_type ctl_mtime{};
+    // cache_info() from inside a request (a solo one never returns to upkeep until it ends), at most every UPKEEP
+    std::chrono::steady_clock::time_point last_info;
+    // fnx_persist_cache_patch.py: what a disk state must match to be adopted by a later run (the model file, this binary,
+    // the MTP folder and K, the card count and every FNX_* setting but the cache's own)
+    std::string park_fingerprint() const {
+        std::string fp = "fnx-park-v1|" + a.gguf;
+        struct stat st{};
+        if (stat(a.gguf.c_str(), &st) == 0) fp += "|" + std::to_string((long long) st.st_size) + "|" + std::to_string((long long) st.st_mtime);
+        char exe[4096] = {};
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n > 0 && stat(exe, &st) == 0) fp += "|" + std::string(exe, (size_t) n) + "|" + std::to_string((long long) st.st_mtime);
+        fp += "|mtp=" + a.mtp_dir + "|K=" + std::to_string(a.K) + "|cards=" + std::to_string(fnx::NCARD);
+        std::vector<std::string> env;
+        for (char** p = environ; *p; ++p) {
+            const std::string kv = *p;
+            if (kv.rfind("FNX_", 0) != 0 || kv.rfind("FNX_PARK", 0) == 0 || kv.rfind("FNX_IDLE", 0) == 0 || kv.rfind("FNX_RESTORE", 0) == 0)
+                continue;
+            env.push_back(kv);
+        }
+        std::sort(env.begin(), env.end());
+        for (const std::string& kv : env) fp += "|" + kv;
+        return fp;
+    }
+    // at QUIT: the idle slots' live conversations and the RAM-parked ones to disk, kept for the next start
+    void persist_cache() {
+        if (cache->dir.empty() || cache->fingerprint.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        int live = 0;
+        for (Slot& s : slots) {
+            if (!s.sess || s.lane < 0 || !s.free() || e.lane_pos(s.lane) <= 0) continue;
+            try {
+                s.sess->persist_live();
+                ++live;
+            } catch (const std::exception& x) {
+                std::fprintf(stderr, "sfnx: a conversation not kept at quit: %s\n", x.what());
+            }
+        }
+        const size_t ram = fnx::persist_ram_parked(*cache);
+        fnx::Engine::SeqState::keep_files = true;   // from here, the disk states stay when the process frees them
+        std::fprintf(stderr, "sfnx: quit: %d live and %zu RAM conversations kept on disk in %.1f s\n", live, ram,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    void cache_info_tick() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_info < UPKEEP) return;
+        last_info = now;
+        cache_info();
+    }
+    void cache_info() {
+        if (info_dir.empty()) return;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path ctl = fs::path(info_dir) / "ctl.txt";
+        const auto mt = fs::last_write_time(ctl, ec);
+        if (ec) ctl_seen = true;   // no ctl.txt yet: its first seq is a new one
+        if (!ec && mt != ctl_mtime) {
+            ctl_mtime = mt;
+            std::ifstream f(ctl);
+            std::string kv, action;
+            long long gib = -1;
+            long seq = -1;
+            while (f >> kv) {
+                const size_t eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+                try {
+                    if (k == "disk_gib") gib = std::stoll(v);
+                    else if (k == "seq") seq = std::stol(v);
+                    else if (k == "action") action = v;
+                } catch (...) {
+                }
+            }
+            if (gib >= 0 && ((size_t) gib << 30) != cache->disk_cap) {
+                cache->disk_cap = (size_t) gib << 30;
+                std::fprintf(stderr, "sfnx: disk cache limit %lld GiB (ctl.txt)\n", gib);
+            }
+            if (ctl_seen && seq != ctl_seq) {
+                const long clicks = std::max(1L, std::min(100L, seq - ctl_seq));
+                const size_t n = action == "oldest" ? fnx::trim_disk(*cache, 0, (size_t) clicks) : action == "all" ? fnx::trim_disk(*cache, 0) : 0;
+                std::fprintf(stderr, "sfnx: ctl.txt %s: %zu conversations deleted from disk\n", action.c_str(), n);
+            }
+            ctl_seen = true;
+            ctl_seq = seq;
+            fnx::trim_disk(*cache, cache->disk_cap);
+        }
+        const double unix_now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto now = std::chrono::steady_clock::now();
+        size_t ck = 0;
+        for (const Slot& s : slots)
+            if (s.sess) ck += s.sess->live_ckpt_bytes();
+        std::ostringstream o;
+        o << "{\"unix\":" << (long long) unix_now << ",\"pid\":" << getpid() << ",\"ram_budget\":" << cache->budget
+          << ",\"disk_cap\":" << cache->disk_cap << ",\"evictions\":" << cache->evictions << ",\"ckpt_bytes\":" << ck
+          << ",\"convs\":[";
+        bool first = true;
+        auto sep = [&] {
+            if (!first) o << ",";
+            first = false;
+        };
+        for (int i = 0; i < (int) slots.size(); ++i) {
+            const Slot& s = slots[(size_t) i];
+            if (s.paused && s.held) {
+                sep();
+                o << "{\"where\":\"ram\",\"slot\":" << i << ",\"tokens\":" << s.held->tokens.size() << ",\"bytes\":" << s.held->total()
+                  << ",\"paused\":true}";
+                continue;
+            }
+            if (s.lane < 0) continue;
+            const int pos = e.lane_pos(s.lane);
+            if (pos <= 0) continue;
+            sep();
+            o << "{\"where\":\"gpu\",\"slot\":" << i << ",\"tokens\":" << pos << ",\"busy\":" << (s.free() ? "false" : "true")
+              << ",\"idle_s\":" << (s.free() ? (long long) std::chrono::duration<double>(now - s.idle_since).count() : 0) << "}";
+        }
+        for (const fnx::CachedConv& p : cache->parked) {
+            if (!p.kv) continue;
+            size_t b = p.kv->on_disk() ? p.kv->map_bytes : p.kv->total();
+            for (const auto& c : p.ckpts) b += c->total();
+            sep();
+            o << "{\"where\":\"" << (p.kv->on_disk() ? "disk" : "ram") << "\",\"tokens\":" << p.len << ",\"bytes\":" << b
+              << ",\"age_s\":" << (p.t_used > 0 ? (long long) (unix_now - p.t_used) : -1) << "}";
+        }
+        o << "]}\n";
+        const fs::path out = fs::path(info_dir) / "status.json", tmp = fs::path(info_dir) / "status.json.tmp";
+        {
+            std::ofstream w(tmp, std::ios::trunc);
+            w << o.str();
+            if (!w) return;
+        }
+        fs::rename(tmp, out, ec);
+    }
     void upkeep() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_upkeep < UPKEEP) return;
         last_upkeep = now;
+        cache_info();
         bool lent = false;
         for (int v : e.arena_lent()) lent = lent || v > 0;
         if (!lent || !e.kv_lent_beyond_hold()) return;   // slots held for --vram-elastic come back with VRAM 0, not by parking
@@ -465,6 +616,12 @@ struct Server {
         for (int i = 0; i < (int) slots.size(); ++i) {
             Slot& s = slots[(size_t) i];
             if (!s.free() || i == reading || s.lane < 0 || e.lane_pages(s.lane) == 0 || now - s.idle_since < IDLE_PARK) continue;
+            if (!s.sess->park_keeps()) {   // parking would drop it: the next turn would read it all again
+                if (s.kept_since != s.idle_since)
+                    std::fprintf(stderr, "sfnx: slot %d idle while experts are lent, but its conversation is larger than the cache: kept on the GPUs\n", i);
+                s.kept_since = s.idle_since;
+                continue;
+            }
             std::fprintf(stderr, "sfnx: slot %d idle %.0f s while experts are lent: its conversation parked\n", i,
                          std::chrono::duration<double>(now - s.idle_since).count());
             s.sess->park();
@@ -476,9 +633,16 @@ struct Server {
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
+        cache->disk_cap = (size_t) std::max<long long>(0, fnx::env_int("FNX_PARK_DISK_GIB", 50)) << 30;
+        if (const char* d = std::getenv("FNX_PARK_DIR"); d && *d) {   // the disk states an earlier run left
+            cache->dir = d;
+            cache->fingerprint = park_fingerprint();
+            fnx::adopt_disk_cache(*cache);
+        }
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess->on_read_rows = read_rows_line;   // GupLLM read progress
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
@@ -493,6 +657,7 @@ struct Server {
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
             sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess->on_read_rows = read_rows_line;   // GupLLM read progress
         }
         return *sl.sess;
     }
@@ -855,7 +1020,11 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+            const std::function<void(int, int)> prog = progress(-1, r.seq);
+            s.read(r.ids, st, [&](int done, int total) {
+                if (prog) prog(done, total);
+                cache_info_tick();
+            }, r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -886,7 +1055,10 @@ struct Server {
             ~PoolShort() { e.on_pool_short = nullptr; }
         } pool_short{e};
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
-        const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
+        const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) {
+            say("T " + std::to_string(t));
+            cache_info_tick();
+        }, &in.stop_now, st);
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
@@ -1049,13 +1221,19 @@ struct Server {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
-                if (in.closed()) return;
+                if (in.closed()) {
+                    persist_cache();
+                    return;
+                }
                 decode_step();
                 continue;
             }
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
-            if (cmd == "QUIT") return;
+            if (cmd == "QUIT") {
+                persist_cache();
+                return;
+            }
             if (cmd == "VRAM") {
                 vram(line);
                 continue;

@@ -89,6 +89,7 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    double t_used = 0;   // unix time it was parked (its last use), for the Cache card
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another
@@ -96,7 +97,17 @@ struct ConvCache {
     std::vector<CachedConv> parked;
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    size_t disk_cap = (size_t) 50 << 30;   // bytes on disk (FNX_PARK_DIR) for parked conversations
+    std::string dir, fingerprint;   // FNX_PARK_DIR and this engine's fingerprint: disk states outlive the run when set
 };
+// the least recently used conversations parked on disk out (at most `at_most` of them) until those left take at most
+// `cap` bytes; returns how many went
+size_t trim_disk(ConvCache& cc, size_t cap, size_t at_most = (size_t) -1);
+// at start: the disk states an earlier run left in cc.dir with this fingerprint into the cache (oldest use first); the
+// files that do not fit are deleted. Returns how many were adopted
+size_t adopt_disk_cache(ConvCache& cc);
+// at quit: the conversations parked in RAM written to cc.dir as disk states (within the disk limit); how many
+size_t persist_ram_parked(ConvCache& cc);
 
 class Session {
 public:
@@ -113,10 +124,16 @@ public:
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+    // GupLLM read progress (2026-11-26): (read, total) inside each prefill pass too, report only, from any thread
+    std::function<void(int, int)> on_read_rows;
     CacheStats cache_stats() const;
+    size_t live_ckpt_bytes() const;   // the live conversation's checkpoints (host memory)
+    void persist_live();   // the engine quits: the live conversation to the disk cache, kept for the next start
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool
     void park();
+    // park() would keep this conversation (it fits the cache budget and the RAM free), so nothing is read again
+    bool park_keeps();
     // the live conversation's whole state out of the engine, held by the caller and not by the cache (outside its
     // budget, never evicted, whatever its length), and the lane emptied; reload() makes such a state the live
     // conversation again, exactly as it was
@@ -141,6 +158,9 @@ private:
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_(size_t held = 0);
+    size_t reply_from_ = 0;   // where the last prompt ended (the model's reply starts there), for the park rule
+    void park_disk_(size_t need);   // the live conversation to a file in FNX_PARK_DIR (when set)
+    size_t disk_held() const;
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs

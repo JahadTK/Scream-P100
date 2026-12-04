@@ -776,7 +776,10 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
 // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
 // card makes the same calls in the same order (seq)
 void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_gather: two cards");
+    if constexpr (NCARD != 2) {   // GupLLM 3-card port: FNX_PF_SP exchanges rows with "the other card": two cards only
+        (void) p, (void) g, (void) base, (void) row_floats, (void) C, (void) s;
+        throw std::runtime_error("FNX_PF_SP needs two cards: set FNX_PF_SP=0");
+    } else {
     const unsigned seq = ++p.gseq;
     const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -792,6 +795,7 @@ void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStr
         ckc(cudaMemcpyAsync(base + (size_t) r0(oth) * row_floats, p.ghb[set], (size_t) rows(oth) * row_floats * sizeof(float), cudaMemcpyDefault, s),
             "gather in");
     cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gnflags + set * 2 + 1), seq, 0), "gather read");
+    }
 }
 
 // edge0_patch6.py: r [C][LAT_HW] (the other card's part of z) += this card's, z's rows at stride LAT_W; f16 values added in f32
@@ -811,7 +815,10 @@ __global__ void k_lat_zadd(const __half* __restrict__ z, __half* __restrict__ r,
 // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
 // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
 void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
+    if constexpr (NCARD != 2) {   // GupLLM 3-card port: Edge0s latent split pairs two cards only
+        (void) p, (void) h, (void) C, (void) zs, (void) s;
+        throw std::runtime_error("FNX_LAT_SPLIT needs two cards");
+    } else {
     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
     const unsigned seq = ++p.lseq;
     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
@@ -825,6 +832,7 @@ void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
     else ckc(cudaMemcpy2DAsync(p.lat16 + oth, pitch, p.lhb[set], row, row, C, cudaMemcpyDefault, s), "latent in");
     cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.lnflags + set * 2 + 1), seq, 0), "latent read");
     ckc(cudaGetLastError(), "latent exchange");
+    }
 }
 // edge0_patch6.py: lrx (the other card's part of z for this card's groups) += this card's: the U half's input. In the pass after the
 // exchange's (a kernel's first launch may wait for the whole context, so nothing is queued behind an exchange's wait in its pass)
@@ -1479,6 +1487,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     embed(0, ch);
     for (size_t i = 0, k = 0; i < nt; i += per, ++k) {
         std::vector<PfChunk> next = chunks_of(i + per, (int) ((k + 1) & 1));
+        pf_rows_base_ = (int) i, pf_rows_pass_ = 0;   // GupLLM read progress
+        for (const PfChunk& c : ch) pf_rows_pass_ += (int) c.tokens.size();
         prefill_pass(ch, staging, [&] { embed(i + per, next); });
         size_t e = i;
         for (const PfChunk& c : ch) {
@@ -1488,6 +1498,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         ch = std::move(next);
     }
 }
+
+namespace {   // GupLLM read progress: a layer's progress note, run by the driver when card 0's stream reaches it
+struct PfRowsNote {
+    std::shared_ptr<std::function<void(int)>> fn;
+    int rows;
+};
+void CUDART_CB pf_rows_note(void* d) {
+    auto* n = static_cast<PfRowsNote*>(d);
+    try {
+        (*n->fn)(n->rows);
+    } catch (...) {
+    }
+    delete n;
+}
+}  // namespace
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
     const auto t_pass = std::chrono::steady_clock::now();
@@ -2140,6 +2165,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
+        }
+        if (on_prefill_rows) {   // GupLLM read progress: the rows read so far, when card 0 gets here
+            auto* note = new PfRowsNote{std::make_shared<std::function<void(int)>>(on_prefill_rows),
+                                        pf_rows_base_ + (int) ((long) pf_rows_pass_ * (l + 1) / NL)};
+            ckc(cudaSetDevice(cb_[0]->dev), "set");
+            ckc(cudaLaunchHostFunc(cb_[0]->st, pf_rows_note, note), "pf rows note");
         }
     }
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");

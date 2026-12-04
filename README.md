@@ -5,7 +5,10 @@ Qwen4-35B-A3B (35B, 3B active, plus a 20B n-gram embedding) on two Tesla P100s. 
 `FNX_DOWN_Q51=2` repacks the Q5_K down experts as Q5_1 at load. Upstream's P100 Q5_K kernel already rounds each block's
 two scale products to f16 before using them, and Q5_1 stores exactly those two f16 values, so the weights the GPU
 multiplies are the same and the greedy answers identical; only the block walk is cheaper. The Q6_K down experts stay
-in upstream's exact half blocks. Every expert stays in VRAM.
+in upstream's exact half blocks. Every expert stays in VRAM. Drafting uses a Qwen4 draft vocabulary
+(`engine/data/draft_vocab_sl_qwen4.bin`: the sl vocabulary plus the 685 tokens that cover 99.5% of Qwen4's own output;
+3.35% of its tokens could never be drafted before), which lifts accepted drafts on fresh text from 65.1% to 66.5% with
+the same answers.
 
 ![Qwen4-35B-A3B on 2x Tesla P100](docs/images/qwen4-2x.png)
 
@@ -16,23 +19,24 @@ same server for comparison:
 
 | | fresh | code edits | doc edits | 39K read | first token | write after read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| this fork, 2 cards | **126.2** | **230.9** | **247.4** | **1905** | 20.4 s | **121.0** |
-| upstream's build, 2 cards | 124.9 | 228.2 | 244.6 | 1824 | 21.3 s | 119.9 |
+| this fork, 2 cards | **126.9** | **227.5** | **246.6** | **1859** | 20.9 s | **120.4** |
+| upstream's build, 2 cards | 124.6 | 227.5 | 244.8 | 1780 | 21.8 s | 120.4 |
 
-At the usual 175 W limit (stock clocks):
+With the limit raised to 250 W (an earlier run, before the Qwen4 draft vocabulary; the cards drew at most 211 W, so only
+reads gain, about 2.5%):
 
 | | fresh | code edits | doc edits | 39K read | first token | write after read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| this fork, 2 cards | **125.9** | **227.2** | **246.7** | **1858** | 20.9 s | **121.9** |
-| upstream's build, 2 cards | 124.9 | 228.0 | 245.2 | 1781 | 21.8 s | 119.1 |
+| this fork, 2 cards | **126.2** | **230.9** | **247.4** | **1905** | 20.4 s | **121.0** |
+| upstream's build, 2 cards | 124.9 | 228.2 | 244.6 | 1824 | 21.3 s | 119.9 |
 
-Several conversations at once (`--batch 4`, our own client; measured earlier with the clocks capped at 1227 MHz and
-without `FNX_DOWN_Q51`, so about 5-8% below this branch's settings):
+Several conversations at once (`--batch 4`, 262K context, our own client, distinct prompts per stream; totals in
+tokens/s):
 
-| | story 1 / 2 / 4 streams | code 1 / 2 / 4 streams | 2K / 8K first token |
+| | story 1 / 2 / 4 streams | code 1 / 2 / 4 streams | 2K / 8K read |
 | --- | ---: | ---: | ---: |
-| this fork, 2 cards | 102.1 / 128.8 / 139.8 | 134.1 / 154.8 / 175.2 | 1.45 s / 4.75 s |
-| upstream's build, 2 cards | 100.7 / 128.9 / 148.6 | 132.5 / 150.2 / 170.0 | 1.47 s / 4.77 s |
+| this fork, 2 cards | 107.4 / 131.8 / 162.5 | 142.0 / 163.9 / 191.0 | 1537 / 1886 |
+| upstream's build, 2 cards | 106.2 / 136.1 / 148.6 | 140.3 / 163.1 / 184.3 | 1484 / 1810 |
 
 ## Run details
 
@@ -48,7 +52,8 @@ without `FNX_DOWN_Q51`, so about 5-8% below this branch's settings):
 
 ## Settings
 
-Upstream's Qwen4 profile (`profile/qwen4-35b-q4_k_xl-768k.template.json`), plus `FNX_DOWN_Q51=2`:
+Upstream's Qwen4 profile (`profile/qwen4-35b-q4_k_xl-768k.template.json`) with the Qwen4 draft vocabulary, plus
+`FNX_DOWN_Q51=2`:
 
 ```sh
 FNX_ARENA=1 \
@@ -103,7 +108,7 @@ build/split/strata-split-2 \
   --serve \
   --native <models>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --mtp nextn \
-  --draft-vocab engine/data/draft_vocab_sl.bin \
+  --draft-vocab engine/data/draft_vocab_sl_qwen4.bin \
   --max-context 786432 \
   --spec 4 \
   --lookup 15 \
@@ -127,8 +132,7 @@ cmake --build build --target strata-split-2
 
 Upstream's `bench.py` (fresh text, code and doc edits of a repeated file, a 38.8K-token read and the answer after it),
 one slot, greedy, on one server for every column, so upstream's build and this fork see the same hardware. Clocks are
-the P100's stock boost (1328 MHz); the limit was raised to 250 W for the chart, though the cards drew at most
-197 / 211 / 190 W. At the usual 175 W limit the numbers are the same within about 2% (reads gain 2.5% at 250 W).
+the P100's stock boost (1328 MHz), the power limit 175 W, nothing else running; one clean pass each, 4 Dec 2026.
 
 ## The branches
 

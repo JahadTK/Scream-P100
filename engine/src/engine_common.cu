@@ -4,6 +4,11 @@
 #include "p100_over.hpp"
 
 #include <cuda_runtime.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cuda_profiler_api.h>
 
 #include <sched.h>
@@ -542,6 +547,15 @@ size_t Engine::SeqState::total() const {
 }
 
 Engine::SeqState::~SeqState() {
+    if (on_disk()) {
+        if (map) munmap(map, map_bytes);
+        close(fd);
+        if (!path.empty() && !keep_files) {
+            unlink(path.c_str());
+            unlink((path + ".meta").c_str());
+        }
+        return;
+    }
     for (void* p : host) std::free(p);
 }
 
@@ -631,7 +645,7 @@ size_t Engine::state_bytes(bool kv) {
 }
 long Engine::host_free_mib() const { return host_available_mib(); }
 
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, const char* dir) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("save_state: a window is not committed");
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
@@ -647,17 +661,99 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        s->bytes[c] = n;
+        if (dir) continue;
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
         s->bytes[c] = n;
     }
+    if (dir) {   // one unlinked file for all cards, its space reserved first (a write past a full disk would be SIGBUS)
+        size_t len = 0;
+        for (int c = 0; c < NCARD; ++c) len += (s->bytes[c] + 4095) / 4096 * 4096;
+        std::string path = std::string(dir) + "/fnx-park-XXXXXX";
+        s->fd = mkstemp(path.data());
+        if (s->fd < 0) throw std::runtime_error("save_state: cannot create a file in " + std::string(dir) + ": " + std::strerror(errno));
+        s->path = path;   // named, so it can outlive this run (its .meta is written by the session)
+        const int fe = posix_fallocate(s->fd, 0, (off_t) len);
+        if (fe != 0) throw std::runtime_error("save_state: " + std::to_string(len >> 20) + " MiB on disk: " + std::strerror(fe));
+        void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+        if (m == MAP_FAILED) throw std::runtime_error(std::string("save_state: mmap: ") + std::strerror(errno));
+        s->map = m;
+        s->map_bytes = len;
+        madvise(m, len, MADV_SEQUENTIAL);
+        size_t off = 0;
+        for (int c = 0; c < NCARD; ++c) {
+            s->host[c] = (char*) m + off;
+            off += (s->bytes[c] + 4095) / 4096 * 4096;
+        }
+    }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
+    if (s->on_disk()) {   // on disk, and out of RAM: written back, then the page cache dropped
+        if (msync(s->map, s->map_bytes, MS_SYNC) != 0) throw std::runtime_error(std::string("save_state: msync: ") + std::strerror(errno));
+        madvise(s->map, s->map_bytes, MADV_DONTNEED);
+        posix_fadvise(s->fd, 0, (off_t) s->map_bytes, POSIX_FADV_DONTNEED);
+    }
     return s;
+}
+
+std::shared_ptr<Engine::SeqState> Engine::adopt_state(const std::string& path, std::vector<int> tokens, const std::vector<size_t>& bytes) {
+    size_t len = 0;
+    for (size_t b : bytes) len += (b + 4095) / 4096 * 4096;
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return nullptr;
+    struct stat st{};
+    if (len == 0 || fstat(fd, &st) != 0 || (size_t) st.st_size != len) {
+        close(fd);
+        return nullptr;
+    }
+    void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+    auto s = std::make_shared<SeqState>();
+    s->fd = fd;
+    s->map = m;
+    s->map_bytes = len;
+    s->kv = true;
+    s->path = path;
+    s->tokens = std::move(tokens);
+    s->bytes = bytes;
+    s->host.assign(bytes.size(), nullptr);
+    size_t off = 0;
+    for (size_t c = 0; c < bytes.size(); ++c) {
+        s->host[c] = (char*) m + off;
+        off += (bytes[c] + 4095) / 4096 * 4096;
+    }
+    madvise(m, len, MADV_SEQUENTIAL);
+    return s;
+}
+
+bool Engine::write_state_file(const SeqState& s, const std::string& path) {
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t len = 0;
+    for (size_t b : s.bytes) len += (b + 4095) / 4096 * 4096;
+    bool ok = posix_fallocate(fd, 0, (off_t) len) == 0;
+    size_t off = 0;
+    for (size_t c = 0; ok && c < s.bytes.size(); ++c) {
+        const char* p = (const char*) s.host[c];
+        for (size_t done = 0; ok && done < s.bytes[c];) {
+            const ssize_t w = pwrite(fd, p + done, s.bytes[c] - done, (off_t) (off + done));
+            if (w <= 0) ok = false;
+            else done += (size_t) w;
+        }
+        off += (s.bytes[c] + 4095) / 4096 * 4096;
+    }
+    ok = ok && fsync(fd) == 0;
+    posix_fadvise(fd, 0, (off_t) len, POSIX_FADV_DONTNEED);
+    close(fd);
+    return ok;
 }
 
 void Engine::load_state(const SeqState& s) {
@@ -679,6 +775,10 @@ void Engine::load_state(const SeqState& s) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
     });
+    if (s.on_disk()) {   // read: its pages out of RAM again
+        madvise(s.map, s.map_bytes, MADV_DONTNEED);
+        posix_fadvise(s.fd, 0, (off_t) s.map_bytes, POSIX_FADV_DONTNEED);
+    }
     history_ = s.tokens;
     pos_ = pos;
     set_images(s.images);

@@ -542,7 +542,7 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
+constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = QOWN;   // GupLLM q4_35b: QOWN (model.hpp)
 constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
 struct AttPart {
     float m, z;
@@ -688,7 +688,11 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
     unsigned long long* nin = (unsigned long long*) r.next_in + (tag & 1) * set_sz;
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
-    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    // GupLLM q4_35b: a run's places past NQH (model.hpp QOWN: three cards' 6, 6, 4 of 16 heads) hold an empty partial
+    auto mine = [&](int chunk, int k) {
+        if (NQH % NCARD != 0 && chunk * ATT_OWN + hl >= NQH) return k == HD ? -INFINITY : 0.f;
+        return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k];
+    };
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -728,7 +732,9 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         float m = take(word(in, NCARD - 2, HD)), z = take(word(in, NCARD - 2, HD + 1)), a = take(word(in, NCARD - 2, i));
         att_merge(m, z, a, mine(g, HD), mine(g, HD + 1), mine(g, i));
         const int hg = g * ATT_OWN + hl;
-        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        // GupLLM q4_35b: past NQH a zero output (the card's zero wo columns read it)
+        if (NQH % NCARD != 0 && hg >= NQH) out[((size_t) t * ATT_OWN + hl) * HD + i] = 0.f;
+        else out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
 }
 
@@ -743,7 +749,11 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
     auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
-    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    // GupLLM q4_35b: a run's places past NQH (model.hpp QOWN: three cards' 6, 6, 4 of 16 heads) hold an empty partial
+    auto mine = [&](int chunk, int k) {
+        if (NQH % NCARD != 0 && chunk * ATT_OWN + hl >= NQH) return k == HD ? -INFINITY : 0.f;
+        return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k];
+    };
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -780,7 +790,9 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
         else att_merge(m, z, a, m2, z2, a2);
     }
     const int hg = g * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    // GupLLM q4_35b: past NQH a zero output (the card's zero wo columns read it)
+    if (NQH % NCARD != 0 && hg >= NQH) out[((size_t) t * ATT_OWN + hl) * HD + i] = 0.f;
+    else out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
 __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,

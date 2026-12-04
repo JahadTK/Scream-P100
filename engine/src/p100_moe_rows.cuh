@@ -332,7 +332,11 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
                 row_run<TY, TT, 7>(W, tab, t, r0 + 7, xp, n, s);
             } else {
                 row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
+#if FNX_Q35   // GupLLM q4_35b (8): upstream's rows_tail_patch.py (poc-4x-p100 5007e53): a slice ending on a group's run 0
+                if (r0 + 1 < nruns) row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
+#else
                 row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
+#endif
                 if (r0 + 2 < nruns) row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
                 if (r0 + 3 < nruns) row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
             }

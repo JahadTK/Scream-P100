@@ -9,7 +9,7 @@
 namespace fnx {
 namespace {
 
-constexpr int PA_G = NQH / NKVH, PA_OWN = NQH / NCARD, PA_W = HD + 2;
+constexpr int PA_G = NQH / NKVH, PA_OWN = QOWN, PA_W = HD + 2;
 constexpr int PA_CHUNK = 64, PA_THREADS = 256, PA_WARPS = PA_THREADS / 32, PA_NSC = HD / KV8_GROUP;
 constexpr int PA_NCM = 33;   // chunks the value kernel keeps (the selection's 2051 cells)
 static_assert((PA_G == 12 || PA_G == 8) && HD == 256 && KV8_GROUP == 32,

@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "gguf.hpp"
+#include <algorithm>
+#include <thread>   // GupLLM q4_35b: repack_q5_k_to_q5_1
 
 namespace fnx {
 namespace conv {
@@ -381,6 +383,57 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     t.data = out.data();
     t.nbytes = out.size();
     t.shard = -1;   // not in a GGUF file any more: readers that stage from the file by offset must take the bytes at t.data
+    t.offset = 0;
+}
+
+// GupLLM q4_35b: Q5_K (256 values in 176 bytes: f16 d, f16 dmin, 12 bytes of 6-bit scales and mins, 32 bytes of high bits, 128 of
+// low nibbles) as eight Q5_1 blocks (32 values in 24 bytes: f16 d, f16 m, the 32 high bits, 16 bytes of nibbles; value
+// q * d + m). Sub-block j of a Q5_K block is d * sc_j * q - dmin * m_j with q in 0..31: the Q5_1 block d' = d * sc_j,
+// m' = -dmin * m_j holds the same q, so only the two scales' rounding to f16 differs. Q5_1's 32-value blocks can be cut
+// at any 32 columns (a card's FF slice of the down experts); Q5_K's 256 cannot. Threads over the blocks
+inline void repack_q5_k_to_q5_1(Tensor& t, std::vector<uint8_t>& out) {
+    if (t.type != T_Q5_K || t.ne[0] % 256 || t.nbytes % 176) throw std::runtime_error(t.name + ": not whole Q5_K rows");
+    const size_t nb = t.nbytes / 176;
+    out.resize(nb * 8 * 24);
+    const uint8_t* src = t.data;
+    uint8_t* dst = out.data();
+    auto work = [src, dst](size_t b0, size_t b1) {
+        for (size_t b = b0; b < b1; ++b) {
+            const uint8_t* p = src + b * 176;
+            uint16_t dh, mh;
+            std::memcpy(&dh, p, 2);
+            std::memcpy(&mh, p + 2, 2);
+            const float d = h2f(dh), mn = h2f(mh);
+            const uint8_t* sc = p + 4;
+            const uint8_t* qh = p + 16;
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* ql = p + 48 + 32 * j;
+                for (int h = 0; h < 2; ++h) {
+                    const int sb = 2 * j + h;
+                    uint8_t s, m;
+                    scale_min_k4(sb, sc, s, m);
+                    uint8_t q[32];
+                    for (int l = 0; l < 32; ++l) q[l] = (uint8_t) ((h ? ql[l] >> 4 : ql[l] & 0xF) | (((qh[l] >> sb) & 1) << 4));
+                    uint8_t* o = dst + (b * 8 + (size_t) sb) * 24;
+                    const uint16_t od = f2h(d * (float) s), om = f2h(-(mn * (float) m));
+                    std::memcpy(o, &od, 2);
+                    std::memcpy(o + 2, &om, 2);
+                    uint32_t hb = 0;
+                    for (int l = 0; l < 32; ++l) hb |= (uint32_t) (q[l] >> 4) << l;
+                    std::memcpy(o + 4, &hb, 4);
+                    for (int l = 0; l < 16; ++l) o[8 + l] = (uint8_t) ((q[l] & 0xF) | ((q[l + 16] & 0xF) << 4));
+                }
+            }
+        }
+    };
+    const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (unsigned i = 0; i < nt; ++i) th.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    for (auto& x : th) x.join();
+    t.type = T_Q5_1;
+    t.data = out.data();
+    t.nbytes = out.size();
+    t.shard = -1;
     t.offset = 0;
 }
 

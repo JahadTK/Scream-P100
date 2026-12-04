@@ -49,8 +49,12 @@ constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
 constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
 #else
+#ifndef FNX_NEXP
+#define FNX_NEXP 512   // GupLLM: 256 for an expert-pruned release (Groot-65B-A6B: 256 experts a layer in its own file)
+#endif
+static_assert(FNX_NEXP % 32 == 0 && FNX_NEXP >= 64 && FNX_NEXP <= 512, "FNX_NEXP: a multiple of 32, 64 to 512");
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+constexpr int NL = 48, NEXP = FNX_NEXP, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
 #endif
@@ -86,10 +90,21 @@ static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+#if FNX_Q35
+constexpr int FF_CARD_MAX = (FF / 64 + NCARD - 1) / NCARD * 64;   // GupLLM q4_35b (7): 64-value units (card_split.hpp)
+#else
+constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;   // GupLLM even 3-card split: 32-value units (card_split.hpp)
+#endif
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
+// the query heads a card owns (merges, gates and multiplies by its wo columns): NQH / NCARD, or for a count that does not divide
+// NQH (GupLLM q4_35b: Qwen4-35B-A3B's 16 heads on three cards) runs of QOWN = ceil(NQH / NCARD): 6, 6, 4. Every card still
+// scores every head over its own K/V positions; a run's places past NQH are only in the exchange's layout and in zero wo
+// columns of the last card, so no head is scored twice and no zero head is scored at all
+constexpr int QOWN = (NQH + NCARD - 1) / NCARD;
+#if !FNX_Q35
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
+#endif
 
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 

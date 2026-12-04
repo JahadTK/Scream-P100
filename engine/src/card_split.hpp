@@ -5,6 +5,86 @@
 
 namespace fnx {
 
+#if FNX_Q35
+// GupLLM q4_35b (Qwen4-35B-A3B): 32 value heads on 16 key heads (2 a key head), 16 query heads owned in runs of QOWN
+// (model.hpp: three cards 6, 6, 4), FF 512. Two cards give upstream's split (K2, V2, F2 below). The value
+// heads do not divide by three: in key-head order (index i = k * VPK + s for value head s * NKH + k) card c takes
+// i in [ceil(c NVH / n), ceil((c + 1) NVH / n)), the first cards one head more: three cards 11, 11, 10, key heads 0-5, 5-10,
+// 11-15 (key head 5's q and k on cards 0 and 1). Every recurrent buffer and kernel takes the card's own counts (CardW nk,
+// nv()), and its ssm_out partial is summed over the cards as before. For a count that divides NVH this is the rule below.
+// FF in whole 64-value blocks (GupLLM q4_35b (7)), the first cards one more: three cards 192, 192, 128 (32-value blocks gave
+// 160-wide slices: 5 blocks, which p100_moe_rows.cuh's down rows walk wrongly, see fnx_q4_35b_patch.py stage 7)
+constexpr int NCARD_MAX = 8;
+constexpr bool ncard_ok(int n) { return (n == 2 || n == 3 || n == 4 || n == 6 || n == 8) && NVH >= n && FF / 64 >= n; }
+constexpr int VPK = NVH / NKH;   // value heads per key head
+static_assert(NVH % NKH == 0, "q4_35b: whole value heads a key head");
+constexpr int vrun_lo(int n, int c) { return (c * NVH + n - 1) / n; }
+constexpr int vhead_card(int n, int v) { return ((v % NKH) * VPK + v / NKH) * n / NVH; }
+constexpr int khead_first(int n, int c) { return vrun_lo(n, c) / VPK; }
+constexpr int khead_count(int n, int c) { return (vrun_lo(n, c + 1) - 1) / VPK - khead_first(n, c) + 1; }
+constexpr int FF_UNIT = 64;
+constexpr int ff_lo(int n, int c) { return FF_UNIT * (c * (FF / FF_UNIT / n) + (c < FF / FF_UNIT % n ? c : FF / FF_UNIT % n)); }
+constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+
+namespace split_check {
+constexpr int K3[3][2] = {{0, 6}, {5, 6}, {11, 5}};
+constexpr int V3a[11] = {0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20};
+constexpr int V3b[11] = {6, 7, 8, 9, 10, 21, 22, 23, 24, 25, 26};
+constexpr int V3c[10] = {11, 12, 13, 14, 15, 27, 28, 29, 30, 31};
+constexpr int F3[3][2] = {{0, 192}, {192, 384}, {384, 512}};
+constexpr int K2[2][2] = {{0, 8}, {8, 8}};
+constexpr int V2a[16] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23};
+constexpr int V2b[16] = {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31};
+constexpr int F2[2][2] = {{0, 256}, {256, 512}};
+template <int M>
+constexpr bool vheads_are(int n, int c, const int (&want)[M]) {
+    int j = 0;
+    for (int v = 0; v < NVH; ++v)
+        if (vhead_card(n, v) == c) {
+            if (j >= M || want[j] != v) return false;
+            ++j;
+        }
+    return j == M;
+}
+template <int NC>
+constexpr bool kf_are(const int (&k)[NC][2], const int (&f)[NC][2]) {
+    for (int c = 0; c < NC; ++c)
+        if (khead_first(NC, c) != k[c][0] || khead_count(NC, c) != k[c][1] || ff_lo(NC, c) != f[c][0] || ff_hi(NC, c) != f[c][1]) return false;
+    return true;
+}
+// any count: every value head on one card beside its key head, each card its run of value heads (at least one), key heads
+// contiguous and covering all, FF slices whole blocks, none empty, covering the width in order
+constexpr bool sound(int n) {
+    for (int v = 0; v < NVH; ++v) {
+        const int c = vhead_card(n, v), k = v % NKH;
+        if (c < 0 || c >= n || k < khead_first(n, c) || k >= khead_first(n, c) + khead_count(n, c)) return false;
+    }
+    for (int c = 0; c < n; ++c) {
+        int nv = 0;
+        for (int v = 0; v < NVH; ++v) nv += vhead_card(n, v) == c;
+        if (nv != vrun_lo(n, c + 1) - vrun_lo(n, c) || nv < 1 || khead_count(n, c) < 1) return false;
+        const int prev_end = c ? khead_first(n, c - 1) + khead_count(n, c - 1) : 0;
+        if (c && (khead_first(n, c) < prev_end - 1 || khead_first(n, c) > prev_end)) return false;
+        if (ff_lo(n, c) % 64 || ff_hi(n, c) <= ff_lo(n, c)) return false;
+    }
+    return khead_first(n, 0) == 0 && khead_first(n, n - 1) + khead_count(n, n - 1) == NKH && ff_lo(n, 0) == 0 && ff_hi(n, n - 1) == FF;
+}
+constexpr bool all_sound() {
+    for (int n = 2; n <= NCARD_MAX; ++n)
+        if (ncard_ok(n) && !sound(n)) return false;
+    return true;
+}
+}  // namespace split_check
+static_assert(split_check::kf_are(split_check::K3, split_check::F3) && split_check::vheads_are(3, 0, split_check::V3a) &&
+                  split_check::vheads_are(3, 1, split_check::V3b) && split_check::vheads_are(3, 2, split_check::V3c),
+              "q4_35b: the split rule moves three cards' split");
+static_assert(split_check::kf_are(split_check::K2, split_check::F2) && split_check::vheads_are(2, 0, split_check::V2a) &&
+                  split_check::vheads_are(2, 1, split_check::V2b),
+              "q4_35b: the split rule moves two cards' split");
+static_assert(split_check::all_sound(), "q4_35b: the split rule breaks for a supported count");
+static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+              "q4_35b: the supported counts are 2, 3, 4, 6 and 8");
+#else
 // the counts the shapes allow: the query heads (NQH) split evenly, so do the value heads (NVH), every card gets at
 // least one 32-value FF block, and every card is a CUDA peer of every other (the prompt path's attention exchange
 // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
@@ -22,7 +102,11 @@ constexpr int khead_first(int n, int c) { return c * (NVH / n) / VPK; }
 constexpr int khead_count(int n, int c) { return ((c + 1) * (NVH / n) - 1) / VPK - khead_first(n, c) + 1; }
 // The FF width in whole 32-value blocks, the first cards one block more when they do not divide evenly: card c's
 // slice [ff_lo, ff_hi). Three cards: 224, 224, 192
-constexpr int ff_lo(int n, int c) { return 32 * (c * (FF / 32 / n) + (c < FF / 32 % n ? c : FF / 32 % n)); }
+// GupLLM even 3-card split (2026-11-26): whole 32-value blocks again, as Strata splits them: two cards 320, 320; three 224, 224, 192.
+// The P100 prompt kernels read the down matrix 64 columns a step and zero a slice's last half step (p100_moe.cu);
+// 64-value blocks (256, 192, 192) left cards 1 and 2 with ~3 GB unused, since card 0 sets every card's slot count
+constexpr int FF_UNIT = 32;
+constexpr int ff_lo(int n, int c) { return FF_UNIT * (c * (FF / FF_UNIT / n) + (c < FF / FF_UNIT % n ? c : FF / FF_UNIT % n)); }
 constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
 
 namespace split_check {
@@ -80,23 +164,11 @@ constexpr bool all_sound() {
     return true;
 }
 }  // namespace split_check
-#if FNX_Q35
-namespace split_check {
-// Qwen4-35B-A3B on two cards: key heads 0-7 / 8-15, each with its two value heads (k and k + 16), FF 256 each
-constexpr int K2Q[2][2] = {{0, 8}, {8, 8}};
-constexpr int V2Q[2][16] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23}, {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}};
-constexpr int F2Q[2][2] = {{0, 256}, {256, 512}};
-}  // namespace split_check
-static_assert(split_check::matches(split_check::K2Q, split_check::V2Q, split_check::F2Q), "the split rule moves two cards' split");
-static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
-static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
-              "Qwen4-35B's 16 query heads: 2, 4 and 8 cards");
-#else
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
-#endif
+#endif   // FNX_Q35
 
 }  // namespace fnx

@@ -619,7 +619,13 @@ struct Up {
         w.n_out = (int) rows.size();
         w.row_bytes = t.row_bytes();
         std::vector<uint8_t> h(rows.size() * w.row_bytes);
+#if FNX_Q35
+        // GupLLM q4_35b: row -1 is a zero row
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i] != -1) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
+#else
         for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
+#endif
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
@@ -694,11 +700,18 @@ struct Up {
         w.row_bytes = blocks.size() * ti.bytes;
         const size_t src_row = t.row_bytes();
         for (int b : blocks)
+#if FNX_Q35
+            if (b < -1 || (size_t) (b + 1) * ti.bytes > src_row)   // GupLLM q4_35b: -1 is a zero block (wo's places past NQH, model.hpp QOWN)
+#else
             if (b < 0 || (size_t) (b + 1) * ti.bytes > src_row)
+#endif
                 throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         for (int r = 0; r < w.n_out; ++r)
             for (size_t b = 0; b < blocks.size(); ++b)
+#if FNX_Q35
+                if (blocks[b] != -1)
+#endif
                 std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
@@ -970,8 +983,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     // attention rows: q heads (q + gate, 2 * HD rows each), KV heads; wo input blocks of the q heads
     std::vector<int> qrows, kvrows, woblocks;
     for (int h = c.q0; h < c.q0 + c.nq; ++h) {
-        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
-        for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
+        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h < NQH ? h * 2 * HD + i : -1);
+        // GupLLM q4_35b: a run's places past NQH (three cards' 6, 6, 4 of 16 heads, model.hpp QOWN) are zero wo columns
+        for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h < NQH ? h * HD / 32 + b : -1);
     }
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
@@ -1366,7 +1380,7 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& 
     auto T = [&](const std::string& n) -> const Tensor& { return m.g.t(b + n); };
     std::vector<int> qrows_all, kvrows_all, woblocks;
     for (int h = c.q0; h < c.q0 + c.nq; ++h)
-        for (int k = 0; k < HD / 32; ++k) woblocks.push_back(h * HD / 32 + k);
+        for (int k = 0; k < HD / 32; ++k) woblocks.push_back(h < NQH ? h * HD / 32 + k : -1);   // GupLLM q4_35b: past NQH, zero (QOWN)
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     LayerW& w = mc.L;
@@ -1501,6 +1515,11 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
 #if FNX_Q35
     if (dir != "nextn") throw std::runtime_error("mtp: Qwen4-35B's draft layer is the GGUF's own: its directory is \"nextn\", not \"" + dir + "\"");
+    // GupLLM q4_35b: llama.cpp's graph_mtp normalises the trunk's residual per hc stream (nextn.hnorm is [N][hc])
+    if (!env_flag("FNX_MTP_NORM_STREAMS")) {
+        setenv("FNX_MTP_NORM_STREAMS", "1", 1);
+        std::fprintf(stderr, "q35: FNX_MTP_NORM_STREAMS=1 (the draft layer normalises each hc stream on its own)\n");
+    }
 #else
     const MtpFiles files(dir);
 #endif
@@ -1712,10 +1731,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.k0 = kparts[c][0];
         cw.nk = kparts[c][1];
         cw.vheads = vparts[c];
-        cw.q0 = c * (NQH / NCARD);
-        cw.nq = NQH / NCARD;
-        cw.kv0 = cw.q0 / (NQH / NKVH);
-        cw.nkv = (cw.q0 + cw.nq - 1) / (NQH / NKVH) - cw.kv0 + 1;
+        // GupLLM q4_35b: runs of QOWN (NQH / NCARD when it divides; three cards with 16 heads 6, 6, 4: the last run's places past NQH
+        // are zero wo columns, model.hpp)
+        cw.q0 = c * QOWN;
+        cw.nq = QOWN;
+        cw.kv0 = std::min(cw.q0, NQH - 1) / (NQH / NKVH);
+        cw.nkv = (std::min(cw.q0 + cw.nq, NQH) - 1) / (NQH / NKVH) - cw.kv0 + 1;
         cw.ff0 = ffparts[c][0];
         cw.ff1 = ffparts[c][1];
         cw.v0 = c * vstep;

@@ -194,6 +194,17 @@ void Gguf::convert_small_tensors() {
     const bool q6_q8 = merged_ > 0 && q6e && std::atoi(q6e) != 0;
     int q6h = 0;
     int q6n = 0;
+    // GupLLM q4_35b: the down experts' K-quant blocks (Q5_K 256 values, Q6_K halves 128) run along the FF width, and a card's slice
+    // must fall on them (model.cpp expert_cols). Two cards (256 each) do; three (192, 192, 128: card_split.hpp) do not, so there the
+    // down experts become 32-value blocks: Q5_K -> Q5_1 (the same values up to the f16 rounding of d sc and dmin m) and Q6_K -> Q8_0
+    // (not exact, as FNX_Q6K_Q8). On two cards FNX_DOWN_Q51 asks for it too: 1 both, 2 the Q5_K down experts only (Q5_1 runs faster
+    // than Q5_K in the P100 expert kernels; Q6_K stays in its exact half blocks), 3 the Q6_K ones only
+    const char* dqe = std::getenv("FNX_DOWN_Q51");
+    const int dq = FNX_NCARD != 2 ? 1 : dqe ? std::atoi(dqe) : 0;
+    if (dq < 0 || dq > 3) throw std::runtime_error("FNX_DOWN_Q51: 0, 1 (Q5_K and Q6_K down experts), 2 (Q5_K only) or 3 (Q6_K only)");
+    const bool down32 = merged_ > 0 && dq != 0;
+    const bool d5 = dq == 1 || dq == 2, d6 = dq == 1 || dq == 3;
+    int d51 = 0, d68 = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         // the routed down experts of some layers: the same values as Q4_0 blocks (a shared expert in Q2_0, as five of the IQ2_XS
@@ -202,6 +213,12 @@ void Gguf::convert_small_tensors() {
             owned_.emplace_back();
             conv::repack_q2_0_to_q4_0(t, owned_.back());
             ++converted_;
+            continue;
+        }
+        if (down32 && t.name.find("ffn_down_exps.") != std::string::npos && ((d5 && t.type == T_Q5_K) || (d6 && t.type == T_Q6_K))) {
+            owned_.emplace_back();
+            if (t.type == T_Q5_K) conv::repack_q5_k_to_q5_1(t, owned_.back()), ++d51;
+            else conv::convert(t, T_Q8_0, owned_.back()), ++d68;
             continue;
         }
         if (merged_ > 0 && t.type == T_Q6_K && t.name.find("_exps.") != std::string::npos) {
@@ -219,6 +236,8 @@ void Gguf::convert_small_tensors() {
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
     if (q6n) std::fprintf(stderr, "gguf: FNX_Q6K_Q8: %d Q6_K expert tensors read as Q8_0 (not exact)\n", q6n);
     if (q6h) std::fprintf(stderr, "gguf: %d Q6_K expert tensors repacked as half blocks (the same values)\n", q6h);
+    if (d51 || d68)
+        std::fprintf(stderr, "gguf: down experts in 32-value blocks for the cards' FF slices: %d Q5_K -> Q5_1, %d Q6_K -> Q8_0\n", d51, d68);
 }
 
 // ---- FNX_LATENT (edge0_patch.py): Edge0-145B's latent MoE (VODNIK-edge0.md). The skeleton GGUF holds every tensor but the routed

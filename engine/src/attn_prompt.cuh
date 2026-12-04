@@ -382,7 +382,9 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
         att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
     }
     const int hg = card * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    // GupLLM q4_35b: past NQH a zero output (the card's zero wo columns read it)
+    if (NQH % NCARD != 0 && hg >= NQH) out[((size_t) t * ATT_OWN + hl) * HD + i] = 0.f;
+    else out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
 }  // namespace

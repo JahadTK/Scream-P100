@@ -257,7 +257,8 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
     auto x_load = [&](const int u) {
 #pragma unroll
         for (int q = 0; q < (PF ? XL : 1); ++q)
-            if (xi[q] >= 0) vx[q] = __ldg(X + std::size_t(xi[q]) * ldx_u + u + (tid & (KU - 1)));
+            if (xi[q] >= 0)   // GupLLM even 3-card split: a slice's columns past K (half a step) are zero
+                vx[q] = u + (tid & (KU - 1)) < nu ? __ldg(X + std::size_t(xi[q]) * ldx_u + u + (tid & (KU - 1))) : make_uint4(0, 0, 0, 0);
     };
     if constexpr (PF) {
         g_load(0);
@@ -321,7 +322,8 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
             uint4 v[XL];
 #pragma unroll
             for (int q = 0; q < XL; ++q)
-                if (xi[q] >= 0) v[q] = __ldg(X + std::size_t(xi[q]) * ldx_u + u0 + (tid & (KU - 1)));
+                if (xi[q] >= 0)   // GupLLM even 3-card split: zero past K
+                    v[q] = u0 + (tid & (KU - 1)) < nu ? __ldg(X + std::size_t(xi[q]) * ldx_u + u0 + (tid & (KU - 1))) : make_uint4(0, 0, 0, 0);
 #pragma unroll
             for (int q = 0; q < XL; ++q)
                 if (xi[q] >= 0) sx[tid + q * NT] = v[q];
@@ -450,7 +452,8 @@ __device__ __forceinline__ void jobv7_tile(const JobArgs& a, uint4* const sm, co
     const auto x_load = [&](const int u) {
 #pragma unroll
         for (int q = 0; q < XL; ++q)
-            if (xi[q] >= 0) vx[q] = __ldg(X + std::size_t(xi[q]) * ldx_u + u + (tid & (KU - 1)));
+            if (xi[q] >= 0)   // GupLLM even 3-card split: a slice's columns past K (half a step) are zero
+                vx[q] = u + (tid & (KU - 1)) < a.K / 8 ? __ldg(X + std::size_t(xi[q]) * ldx_u + u + (tid & (KU - 1))) : make_uint4(0, 0, 0, 0);
     };
     const auto x_store = [&] {
 #pragma unroll
@@ -578,7 +581,8 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
 // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
 void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
     cudaStream_t s = (cudaStream_t) st;
-    if (A.n_in % 64) throw std::runtime_error("p100 moe: columns not in units of 64");
+    // GupLLM even 3-card split: the guarded job kernels (FNX_PF_JOBV >= 1) take a last half step of 32 columns; mode 0 reads unguarded
+    if (A.n_in % 32 || (A.n_in % 64 && mode == 0)) throw std::runtime_error("p100 moe: columns not in units of 64 (32 with FNX_PF_JOBV)");
     JobArgs a{};
     a.t = tabs(s);
     a.wa = (const char*) A.p;

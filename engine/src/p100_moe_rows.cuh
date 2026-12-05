@@ -151,7 +151,12 @@ struct RowArgs {
     const int* wlist;
     int wlayer;
     unsigned* werr;
+    // FNX_ROWS_SWIGLU (qwen4-dev, with XS): X is null and the rows are made from the gate|up output gu ([row][gate ffs | up ffs] floats) while staged
+    const float* gu;
+    int ffs;
 };
+// k_swiglu_h16_60's (moe_mma.cu) silu, the same expression
+__device__ __forceinline__ float silu_rows(float x) { return x / (1.0f + __expf(-x)); }
 
 // one run of the row: its 32 weights, then each token's sum. On the IQ gate|up types the products stay on the grid's small integers and the
 // run's scale goes once on each sum: 16 multiplies a run fewer, and an FP16 sum of 16 products keeps its bits as well as the scaled ones
@@ -308,9 +313,26 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     const int n = min(TT, __ldg(&J->n));
     uint4* const xs = tab + TabU<TY>::n;   // XS: the job's n rows after the tables
     if constexpr (XS) {
-        for (int k = 0; k < n; ++k) {
-            const uint4* src = a.X + size_t(__ldg(&J->y[k])) * a.ldx_u;
-            for (int i = tid; i < a.ldx_u; i += BT) xs[size_t(k) * a.ldx_u + i] = __ldg(src + i);
+        if (a.gu) {   // FNX_ROWS_SWIGLU: row y of the down rows is __float2half(silu(gate) * up) of gate|up row y, as k_swiglu_h16_60 makes it
+            for (int k = 0; k < n; ++k) {
+                const float* g = a.gu + size_t(__ldg(&J->y[k])) * 2 * a.ffs;
+                for (int i = tid; i < a.ldx_u; i += BT) {
+                    uint32_t hw[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int c = i * 8 + 2 * j;
+                        const __half h0 = __float2half(silu_rows(g[c]) * g[a.ffs + c]);
+                        const __half h1 = __float2half(silu_rows(g[c + 1]) * g[a.ffs + c + 1]);
+                        hw[j] = (uint32_t) __half_as_ushort(h0) | ((uint32_t) __half_as_ushort(h1) << 16);
+                    }
+                    xs[size_t(k) * a.ldx_u + i] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                }
+            }
+        } else {
+            for (int k = 0; k < n; ++k) {
+                const uint4* src = a.X + size_t(__ldg(&J->y[k])) * a.ldx_u;
+                for (int i = tid; i < a.ldx_u; i += BT) xs[size_t(k) * a.ldx_u + i] = __ldg(src + i);
+            }
         }
     }
     __syncthreads();
@@ -522,6 +544,52 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
 }
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st) {
     p100_moe_rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, 0, st);
+}
+// FNX_ROWS_SWIGLU=1 (qwen4-dev): the down rows (all jobs, phase 0) with their activations made from the gate|up output gu while staged (XS), so
+// swiglu_h16's launch goes. False (nothing launched) when the staged form would not be taken: FNX_ROWS_SWIGLU or FNX_ROWS_XS off, the window's
+// rows past FNX_ROWS_XS_KB, or a type with tables
+bool p100_moe_rows_swiglu(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const float* gu, int ffs, float* out, void* st) {
+    static const bool on = [] {
+        const char* e = std::getenv("FNX_ROWS_SWIGLU");
+        const bool v = e && std::atoi(e) != 0;
+        if (v) std::fprintf(stderr, "fnx: FNX_ROWS_SWIGLU 1: the down rows' activations made from the gate|up output in the row kernel (swiglu_h16 folded in)\n");
+        return v;
+    }();
+    if (!on || A.n_in != ffs || A.n_in % 32 || A.n_in / 8 % 4) return false;
+    const size_t xb = rows_xs_bytes();
+    const int tt = T <= 4 ? std::max(T, 1) : T <= 6 ? 6 : T <= 8 ? 8 : T <= 12 ? 12 : 16;
+    if (!xb || size_t(tt) * (A.n_in / 8) * 16 > xb) return false;
+    if (A.type != T_Q4_K && A.type != T_Q5_K && A.type != T_Q6_KH && A.type != T_Q5_1 && A.type != T_Q8_0 && A.type != T_Q4_0) return false;
+    if (noc_mode().g2) return false;   // the phase-2 lane forms (phase 0 here, but kept to the plain launch's choice)
+    cudaStream_t s = (cudaStream_t) st;
+    RowArgs a{};
+    a.t = tabs(s);
+    a.wa = (const char*) A.p;
+    a.sa = sa;
+    a.row_bytes = A.row_bytes;
+    a.ep = A.ep;
+    a.jobs = jobs;
+    a.njobs = njobs;
+    a.X = nullptr;
+    a.Y = out;
+    a.ldx_u = A.n_in / 8;
+    a.N = A.n_out;
+    a.K = A.n_in;
+    a.phase = 0;
+    a.ldcg = rows_ldcg();
+    a.gu = gu;
+    a.ffs = ffs;
+    switch (A.type) {
+        case T_Q4_0: rows_launch<2>(a, T, njobs_cap, s); break;
+        case T_Q4_K: rows_launch<12>(a, T, njobs_cap, s); break;
+        case T_Q5_K: rows_launch<13>(a, T, njobs_cap, s); break;
+        case T_Q6_KH: rows_launch<46>(a, T, njobs_cap, s); break;
+        case T_Q5_1: rows_launch<7>(a, T, njobs_cap, s); break;
+        default: rows_launch<8>(a, T, njobs_cap, s); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows (swiglu): ") + cudaGetErrorString(e));
+    return true;
 }
 
 bool p100_overlap_on() {

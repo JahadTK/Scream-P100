@@ -545,7 +545,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
 template <int T, bool H16> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
-    if constexpr (!H16) {
+    if constexpr (!H16 && H_UB == 8) {   // UP8 is built for 8 lo blocks (Qwen4-35B; Flash-Next has 10)
         if (a.up8 && grid == H_BLOCKS && H_UPS <= 2 * grid) {   // FNX_HC_UP8
             if constexpr (T > 8) { k_hc<T, false, false, false, true><<<grid, H_DT, 0, st>>>(a); return; }
             else {

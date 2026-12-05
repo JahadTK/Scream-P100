@@ -1763,6 +1763,18 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         static const int g = (int) env_int("FNX_RING_GRID", 0);
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
     }
+#else
+    // FNX_RING_GRID=n (qwen4-dev, CUDA): a window sum on at least n blocks (as many as it has elements for) instead of at least 4: a small window's
+    // sum had 4 blocks, so each thread took several elements' host round trips in turn (p2p_xchg_bench: 2048 words on three cards 7.9 us on 4
+    // blocks, 5.4 on 8). Which thread takes an element changes, not its sums
+    if (T <= MAXT) {
+        static const int g = [] {
+            const int v = (int) env_int("FNX_RING_GRID", 0);
+            if (v) std::fprintf(stderr, "fnx: FNX_RING_GRID %d: window sums on at least %d blocks\n", v, v);
+            return v;
+        }();
+        if (g > 0) grid = std::max(grid, std::min(g, (T * NP + 255) / 256));
+    }
 #endif
     if (r.peer && T <= MAXT) {
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
@@ -2402,7 +2414,15 @@ void router_route(const uint16_t* W, const float* x, float* logits, int T, int* 
         if (q) std::fprintf(stderr, "fnx: FNX_RR_RQ4: the router's warps take 4 rows at every window size\n");
         return q;
     }();
-#define FNX_RR(t) do { if (rq4 && rr_rq<t>() != 4) k_router_route<t, 4><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR * 4 - 1) / (RR_THREADS / 32 / RR_WPR * 4) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
+    // FNX_RR_RQ1=1 (qwen4-dev): one row a warp pair (65 blocks of 4 rows instead of 33 of 8 at small windows): every row's sum as before (its
+    // chunks in order, the butterfly, half 0 + half 1), twice the blocks to hide the weights' latency (FNX_RR_TIMES: ~9 us to the tail of 20)
+    static const bool rq1 = [] {
+        const bool q = env_int("FNX_RR_RQ1", 0) != 0;
+        if (q) std::fprintf(stderr, "fnx: FNX_RR_RQ1: the router's warp pairs take 1 row each\n");
+        return q;
+    }();
+#define FNX_RR(t) do { if (rq1 && !rq4) k_router_route<t, 1><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR - 1) / (RR_THREADS / 32 / RR_WPR) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
+    else if (rq4 && rr_rq<t>() != 4) k_router_route<t, 4><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR * 4 - 1) / (RR_THREADS / 32 / RR_WPR * 4) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
     else k_router_route<t><<<(NEXP + 1 + rr_rows<t>() - 1) / rr_rows<t>() + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); } while (0)
     switch (T) {
         case 1: FNX_RR(1); break;

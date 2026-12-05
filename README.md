@@ -47,6 +47,8 @@ the previous version; each is off unless its switch is set):
 | `FNX_FOLD=15` | with every expert in VRAM, the row kernels' f16 rows come from the router's blocks (a launch less a layer) |
 | `FNX_RING_GRID=16` | three cards: the ring sums on 16 blocks |
 
+![Qwen4-35B-A3B on 3x Tesla P100, several conversations](docs/images/qwen4-3x-streams.png)
+
 Several conversations at once (`--batch 4`, 262K context, our own client, distinct prompts per stream; totals in
 tokens/s):
 

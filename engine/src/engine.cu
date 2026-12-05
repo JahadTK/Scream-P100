@@ -31,6 +31,8 @@
 
 namespace fnx {
 
+// p100_moe_rows.cuh (FNX_ROWS_SWIGLU, qwen4-dev): the down rows with their activations made from the gate|up output; false when not taken
+bool p100_moe_rows_swiglu(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const float* gu, int ffs, float* out, void* st);
 
 // FNX_CVEC=file[:scale][,file[:scale]...] (the old engine's --control-vector-scaled), FNX_CVEC_LAYERS=first,last (its
 // --control-vector-layer-range, inclusive, within 1..NL-2: the last layer's write goes into the head's read), FNX_CVEC_MODE=
@@ -1806,6 +1808,17 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (b.ekeep && lyr >= 0 && lyr < NL) rt.keep = b.ekeep + (size_t) lyr * (NEXP / 32);   // FNX_EXPERT_MASK (maska_patch.py)
     if (cpu) rt.cpu = cpu_sp ? 2 : 1, rt.cpu_dev = p100_cpu_dev(b.cpux);
     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
+    // FNX_ROUTE_SPLIT=M (qwen4-dev; 2, 4 or 8): with no expert cache (and so none of the copy or CPU paths) the router makes jobs of at most M rows
+    // and the plain path's row kernels are launched for min(T, M) rows: a row kernel built for the window's 16 rows carried 16 rows' registers
+    // and loops for jobs of one or two (rows_bench.cu: gate|up 282 -> 195 us at 16 rows, the same bits)
+    static const int route_split = [] {
+        const int v = (int) env_int("FNX_ROUTE_SPLIT", 0);
+        if (v != 0 && v != 2 && v != 4 && v != 8) throw std::runtime_error("FNX_ROUTE_SPLIT: 0 (off), 2, 4 or 8 rows a job");
+        if (v) std::fprintf(stderr, "fnx: FNX_ROUTE_SPLIT %d: jobs of at most %d rows without an expert cache, the row kernels built for that many\n", v, v);
+        return v;
+    }();
+    if (route_split && !live && !over && !cpu && !lat && !sh_in && b.xh16) rt.split = route_split;
+    const int Tr = rt.split ? std::min(T, rt.split) : T;   // the plain path's row kernels' rows
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
     if (over && (fold & 2) && !lat) rt.xh = b.xh16;
@@ -1916,14 +1929,18 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else if (b.xh16) {
         if (lat) lat_in();
         else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
-        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
+        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {
     } else if (b.xh16 && !sh_in) {
+        // FNX_ROWS_SWIGLU (qwen4-dev): the down row kernel makes its activations from b.gu (swiglu_h16 folded in), when its staged form applies
+        if (!lat && p100_moe_rows_swiglu(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, Tr, b.gu, ffs, b.part, b.st)) {
+        } else {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
-        p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+        p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, Tr, b.h16, b.part, b.st);
+        }
     } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
         lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);

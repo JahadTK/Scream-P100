@@ -299,6 +299,7 @@ struct RouteTail {
     // for the CPU; the others take slots as without the CPU path (list, and box: the copy engine's mailbox)
     int* cpu_list = nullptr;
     int cpu_share = 100;
+    int split = 0;                    // FNX_ROUTE_SPLIT (qwen4-dev): jobs of at most `split` rows (no expert cache only; 0: a job an expert)
 };
 void router_route(const uint16_t* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,

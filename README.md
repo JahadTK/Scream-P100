@@ -47,6 +47,8 @@ the previous version; each is off unless its switch is set):
 | `FNX_RR_RQ1=1` | the router on one row a warp pair |
 | `FNX_FOLD=15` | with every expert in VRAM, the row kernels' f16 rows come from the router's blocks (a launch less a layer) |
 
+![Qwen4-35B-A3B on 2x Tesla P100, several conversations](docs/images/qwen4-2x-streams.png)
+
 Several conversations at once (`--batch 4`, 262K context, our own client, distinct prompts per stream; totals in
 tokens/s):
 
